@@ -430,7 +430,9 @@ class Verifier:
                                       "ffprobe is required to validate audio/video; install FFmpeg")
         try:
             result = subprocess.run(
-                [probe, "-v", "error", "-count_packets", "-show_streams", "-show_format",
+                # Use repeat+error so AV_LOG_SKIP_REPEATED cannot swallow a real packet error
+                # into FFmpeg 8.x's identical trailing 0-byte EOF Opus parser flush message.
+                [probe, "-v", "repeat+error", "-count_packets", "-show_streams", "-show_format",
                  "-show_versions", "-of", "json", str(path)],
                 # Keep ffprobe JSON as bytes so the locale cannot affect decoding.
                 capture_output=True, timeout=60,

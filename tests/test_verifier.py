@@ -444,9 +444,12 @@ def test_verify_media_ffmpeg8_opus_eof_flush_stderr_accepted(tmp_path):
     )
 
     with patch("core.verifier.shutil.which", return_value="/usr/bin/ffprobe"), \
-         patch("core.verifier.subprocess.run", return_value=completed):
+         patch("core.verifier.subprocess.run", return_value=completed) as run_mock:
         res = Verifier.verify(webm_file)
 
+    cmd_args = run_mock.call_args.args[0]
+    assert "repeat+error" in cmd_args
+    assert "-show_versions" in cmd_args
     assert res.valid, res.error_message
     assert res.detected_type == "audio/webm"
     assert res.details["duration_seconds"] == pytest.approx(0.308)
