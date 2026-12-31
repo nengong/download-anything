@@ -70,6 +70,32 @@ class Fetcher:
             return False
         return True
 
+    _URL_IN_TEXT_REGEX = re.compile(r"https?://[^\s\"'<>]+")
+
+    @classmethod
+    def _redact_url_in_text(cls, text: str) -> str:
+        """Strip userinfo, query parameters, and fragments from URLs inside error messages."""
+        def _clean_match(match: re.Match) -> str:
+            raw = match.group(0)
+            trailing = ""
+            while raw and raw[-1] in ".,;:)]}":
+                trailing = raw[-1] + trailing
+                raw = raw[:-1]
+            try:
+                parsed = urlsplit(raw)
+                host = parsed.hostname or ""
+                if not host:
+                    return "[redacted-url]" + trailing
+                try:
+                    port = f":{parsed.port}" if parsed.port else ""
+                except ValueError:
+                    port = ""
+                return f"{parsed.scheme}://{host}{port}{parsed.path}" + trailing
+            except ValueError:
+                return "[redacted-url]" + trailing
+
+        return cls._URL_IN_TEXT_REGEX.sub(_clean_match, text or "")
+
     @staticmethod
     def _looks_like_html_bytes(chunk: bytes) -> bool:
         sample = (chunk or b"").lstrip()[:512].lower()
@@ -164,7 +190,10 @@ class Fetcher:
             part_path.unlink(missing_ok=True)
             raise DownloadError("Range response does not prove the partial file is complete")
 
-        resp.raise_for_status()
+        try:
+            resp.raise_for_status()
+        except requests.HTTPError as http_err:
+            raise DownloadError(self._redact_url_in_text(str(http_err))) from None
 
         base_ct = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
         if reject_html and base_ct in ("text/html", "application/xhtml+xml"):
@@ -343,13 +372,6 @@ class Fetcher:
         if headers:
             req_headers.update(headers)
 
-        existing_bytes = 0
-        if part_path.exists():
-            existing_bytes = part_path.stat().st_size
-            if existing_bytes > self.options.max_bytes:
-                part_path.unlink(missing_ok=True)
-                existing_bytes = 0
-
         attempt_count = self.options.max_retries if max_retries is None else max(0, int(max_retries))
         hop_limit = 5 if max_redirects is None else max(0, int(max_redirects))
 
@@ -358,6 +380,14 @@ class Fetcher:
         last_error = None
         for attempt in range(1, attempt_count + 1):
             try:
+                if part_path.exists():
+                    existing_bytes = part_path.stat().st_size
+                    if existing_bytes > self.options.max_bytes:
+                        part_path.unlink(missing_ok=True)
+                        existing_bytes = 0
+                else:
+                    existing_bytes = 0
+
                 attempt_headers = dict(req_headers)
                 if active_url != url:
                     for key in list(attempt_headers):
@@ -428,15 +458,8 @@ class Fetcher:
                             active_url = candidate_mirrors[attempt - 1]
                             if part_path.exists():
                                 part_path.unlink(missing_ok=True)
-                                existing_bytes = 0
-                        else:
-                            if part_path.exists():
-                                existing_bytes = part_path.stat().st_size
                     except Exception:
-                        if part_path.exists():
-                            existing_bytes = part_path.stat().st_size
-                elif part_path.exists():
-                    existing_bytes = part_path.stat().st_size
+                        pass
                 if attempt < attempt_count or allow_curl_fallback:
                     time.sleep(1.0 * attempt)
 
@@ -452,7 +475,8 @@ class Fetcher:
         # Retries exhausted
         if part_path.exists() and part_path.stat().st_size == 0:
             part_path.unlink(missing_ok=True)
-        raise DownloadError(f"Download failed after {attempt_count} attempts: {last_error}")
+        redacted_err = self._redact_url_in_text(str(last_error)) if last_error is not None else "None"
+        raise DownloadError(f"Download failed after {attempt_count} attempts: {redacted_err}")
 
     def _download_via_curl(
         self,

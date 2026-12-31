@@ -1,6 +1,7 @@
 """
 Pinterest Public Single-Pin Image and Native Video Extractor Driver
 """
+from contextlib import contextmanager
 from dataclasses import dataclass
 import io
 import json
@@ -111,6 +112,10 @@ class PinterestDriver(YtDlpFallbackDriver):
         r"""\bURI=(?:"([^"]*)"|'([^']*)'|([^,\s]+))""",
         re.IGNORECASE,
     )
+    HLS_KEY_METHOD_REGEX = re.compile(
+        r"""\bMETHOD=(?:"([^"]*)"|'([^']*)'|([^,\s]+))""",
+        re.IGNORECASE,
+    )
 
     IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "webp", "gif"}
     VIDEO_EXTENSIONS = {"mp4", "m3u8", "mov", "m4v", "webm"}
@@ -182,6 +187,52 @@ class PinterestDriver(YtDlpFallbackDriver):
             if self._matches_claimed_domain(parsed.hostname):
                 return True
         return False
+
+    def redact_url(self, raw_url: str) -> str:
+        """Return canonical single-Pin URL or query/credential/subdomain-stripped Pinterest URL."""
+        try:
+            canonical_url, _ = self._resolve_canonical_pin(raw_url)
+            return canonical_url
+        except Exception:
+            pass
+        clean = (raw_url or "").strip().replace("\\", "/")
+        try:
+            parsed = urlsplit(clean)
+            scheme = parsed.scheme.lower() if parsed.scheme.lower() in ("http", "https") else "https"
+            host = (parsed.hostname or "").lower().rstrip(".")
+            if host == "pin.it" or host.endswith(".pin.it"):
+                return f"{scheme}://pin.it{parsed.path or '/'}"
+            base = self._match_pinterest_base_domain(host) or "pinterest.com"
+            safe_host = host if host == base else f"www.{base}"
+            if host != base:
+                sub = host[: -(len(base) + 1)]
+                if "." not in sub and (
+                    sub in self.ALLOWED_WEB_SUBDOMAINS or self.LOCALE_SUBDOMAIN_REGEX.fullmatch(sub)
+                ):
+                    safe_host = host
+            return f"{scheme}://{safe_host}{parsed.path or '/'}"
+        except ValueError:
+            return "https://www.pinterest.com/"
+
+    @staticmethod
+    def _has_ytdlp_native_aes() -> bool:
+        try:
+            from yt_dlp.dependencies import Cryptodome
+            return bool(getattr(Cryptodome, "AES", None))
+        except Exception:
+            return False
+
+    @classmethod
+    def _is_hls_format(cls, fmt: Dict[str, Any]) -> bool:
+        protocol = str(fmt.get("protocol") or "").lower()
+        ext = str(fmt.get("ext") or "").lower().lstrip(".")
+        url_path = urlsplit(str(fmt.get("url") or "")).path.lower()
+        return (
+            protocol in ("m3u8", "m3u8_native", "m3u8_frag_urls")
+            or "m3u8" in protocol
+            or ext == "m3u8"
+            or url_path.endswith(".m3u8")
+        )
 
     @classmethod
     def _is_pinimg_https_url(cls, url: Any) -> bool:
@@ -553,6 +604,25 @@ class PinterestDriver(YtDlpFallbackDriver):
                     )
                     if is_playlist_attr and resolved_attr not in child_playlists:
                         child_playlists.append(resolved_attr)
+
+                if upper_line.startswith(("#EXT-X-KEY:", "#EXT-X-SESSION-KEY:")):
+                    m_method = cls.HLS_KEY_METHOD_REGEX.search(line)
+                    raw_method = (
+                        (m_method.group(1) if m_method.group(1) is not None
+                         else (m_method.group(2) if m_method.group(2) is not None else m_method.group(3)))
+                        if m_method
+                        else ""
+                    ).strip().upper()
+                    if not raw_method:
+                        raise ExtractionError(
+                            "Invalid EXT-X-KEY tag without METHOD in Pinterest HLS manifest."
+                        )
+                    if raw_method != "NONE":
+                        if raw_method != "AES-128" or not cls._has_ytdlp_native_aes():
+                            raise ExtractionError(
+                                "Encrypted Pinterest HLS stream (EXT-X-KEY) requires native yt-dlp AES "
+                                "decryption; external FFmpeg network downloader is forbidden."
+                            )
                 continue
 
             if "\\" in line:
@@ -1067,6 +1137,47 @@ class PinterestDriver(YtDlpFallbackDriver):
             metadata=metadata,
         )
 
+    @contextmanager
+    def _forbid_external_network_downloaders(self, ydl: Any):
+        """Ensure controlled YoutubeDL never delegates network I/O to FFmpegFD or any ExternalFD."""
+        if not (hasattr(ydl, "_request_director") and callable(getattr(ydl, "dl", None))):
+            yield
+            return
+
+        from yt_dlp.downloader import get_suitable_downloader
+        from yt_dlp.downloader.external import ExternalFD
+
+        setattr(ydl, "_pinterest_forbid_external_fd", True)
+        orig_ydl_dl = ydl.dl
+
+        def guarded_dl(name, info, subtitle=False, test=False):
+            fd_cls = get_suitable_downloader(info, ydl.params, to_stdout=(name == "-"))
+            if isinstance(fd_cls, type) and issubclass(fd_cls, ExternalFD):
+                raise DownloadError(
+                    "External network downloader (FFmpegFD/ExternalFD) is forbidden for Pinterest media."
+                )
+            return orig_ydl_dl(name, info, subtitle=subtitle, test=test)
+
+        ydl.dl = guarded_dl
+
+        orig_ext_init = ExternalFD.__init__
+        already_wrapped = getattr(orig_ext_init, "_pinterest_guarded", False)
+        if not already_wrapped:
+            def guarded_ext_init(fd_self, fd_ydl, params):
+                if getattr(fd_ydl, "_pinterest_forbid_external_fd", False):
+                    raise DownloadError(
+                        "FFmpegFD and external network downloaders are forbidden for Pinterest media."
+                    )
+                return orig_ext_init(fd_self, fd_ydl, params)
+
+            setattr(guarded_ext_init, "_pinterest_guarded", True)
+            ExternalFD.__init__ = guarded_ext_init
+        try:
+            yield
+        finally:
+            if not already_wrapped and ExternalFD.__init__ is guarded_ext_init:
+                ExternalFD.__init__ = orig_ext_init
+
     def _install_ytdlp_urlopen_guard(
         self,
         ydl: Any,
@@ -1218,7 +1329,12 @@ class PinterestDriver(YtDlpFallbackDriver):
                         payload = bytes(buf)
                         if is_m3u8:
                             text_body = payload.decode("utf-8", errors="replace")
-                            self._validate_m3u8_text(current_url, text_body)
+                            try:
+                                self._validate_m3u8_text(current_url, text_body)
+                            except ExtractionError as exc:
+                                if transfer_mode:
+                                    raise DownloadError(str(exc)) from None
+                                raise
 
                         clean_resp_headers = {
                             k: v
@@ -1302,6 +1418,38 @@ class PinterestDriver(YtDlpFallbackDriver):
 
         return validated
 
+    def _choose_direct_format(
+        self,
+        info: Dict[str, Any],
+        audio_only: bool,
+        max_bytes: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        chosen = super()._choose_direct_format(info, audio_only=audio_only, max_bytes=max_bytes)
+        if chosen is not None:
+            return chosen
+        if audio_only:
+            formats = [f for f in (info.get("formats") or []) if isinstance(f, dict) and f.get("url")]
+            has_adaptive = any(
+                self._is_hls_format(f)
+                or "dash" in str(f.get("protocol") or "").lower()
+                or str(f.get("ext") or "").lower() == "mpd"
+                for f in formats
+            )
+            if not has_adaptive:
+                # Codec-less direct progressive MP4 (e.g. Pinterest V_720P): download hop-by-hop via
+                # Fetcher and let cli.py extract the local audio track via FFmpeg without network I/O.
+                direct_unknown = [
+                    f for f in formats
+                    if self._is_direct(f) and f.get("vcodec") is None and f.get("acodec") is None
+                ]
+                if direct_unknown:
+                    direct_unknown.sort(
+                        key=lambda f: (f.get("height") or 0, f.get("tbr") or 0, self._size(f)),
+                        reverse=True,
+                    )
+                    return self._prefer_under_limit(direct_unknown, max_bytes)
+        return None
+
     def _extract_native_video(
         self,
         canonical_url: str,
@@ -1335,7 +1483,8 @@ class PinterestDriver(YtDlpFallbackDriver):
                 self._install_ytdlp_urlopen_guard(
                     ydl, pin_id=pin_id, max_bytes=max_bytes, transfer_mode=False
                 )
-                info = ydl.extract_info(canonical_url, download=False)
+                with self._forbid_external_network_downloaders(ydl):
+                    info = ydl.extract_info(canonical_url, download=False)
         except (AccessDeniedError, ExtractionError, FileTooLargeError):
             raise
         except Exception as exc:
@@ -1382,15 +1531,19 @@ class PinterestDriver(YtDlpFallbackDriver):
                 download_options=dict(self.STRICT_PINIMG_HTTP_OPTIONS),
             )
         else:
-            # HLS-only or split audio/video streams: fetch and line-validate every m3u8
-            # manifest (variants, segments, EXT-X-KEY/MAP/MEDIA) on HTTPS pinimg.com first.
+            # HLS-only or split audio/video streams: fetch and line-validate only actual HLS
+            # manifests (variants, segments, EXT-X-KEY/MAP/MEDIA) on HTTPS pinimg.com first;
+            # non-HLS direct formats in the candidate pool are probed as binary video streams.
             manifest_urls: List[str] = []
             for fmt in valid_formats:
                 fmt_url = fmt["url"]
-                if fmt_url not in manifest_urls:
-                    manifest_urls.append(fmt_url)
-                if fmt_url not in validated_hls_urls:
-                    self._validate_pinimg_hls_manifest(fmt_url, _visited=validated_hls_urls)
+                if self._is_hls_format(fmt):
+                    if fmt_url not in manifest_urls:
+                        manifest_urls.append(fmt_url)
+                    if fmt_url not in validated_hls_urls:
+                        self._validate_pinimg_hls_manifest(fmt_url, _visited=validated_hls_urls)
+                else:
+                    self._probe_pinimg_media(fmt_url, expect_kind="video")
 
             ext = self._native_audio_ext(filtered_info) if audio_only else "mp4"
             selector = "ba/b" if audio_only else "bv*+ba/b"
@@ -1575,7 +1728,7 @@ class PinterestDriver(YtDlpFallbackDriver):
                 fmt_url = fmt.get("url")
                 if not self._is_pinimg_https_url(fmt_url):
                     raise DownloadError("Pinterest video download resolved outside allowed HTTPS pinimg.com hosts.")
-                if urlsplit(fmt_url).path.lower().endswith(".m3u8") and fmt_url not in visited_manifests:
+                if self._is_hls_format(fmt) and fmt_url not in visited_manifests:
                     try:
                         self._validate_pinimg_hls_manifest(fmt_url, _visited=visited_manifests)
                     except AccessDeniedError:
@@ -1613,7 +1766,8 @@ class PinterestDriver(YtDlpFallbackDriver):
                 self._install_ytdlp_urlopen_guard(
                     ydl, pin_id=pin_id, max_bytes=max_bytes, transfer_mode=True
                 )
-                ydl.download([canonical_url])
+                with self._forbid_external_network_downloaders(ydl):
+                    ydl.download([canonical_url])
 
             produced = [
                 path for path in temp_dir.iterdir()

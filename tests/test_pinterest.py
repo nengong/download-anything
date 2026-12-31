@@ -1479,3 +1479,243 @@ def test_errors_and_metadata_redact_raw_query_params_fragments_and_subdomains(
             assert sensitive_query not in txt
             assert sensitive_frag not in txt
             assert PIN_IMAGE_URL in txt
+
+
+def test_aes128_hls_blocks_ffmpeg_fd_with_zero_ffmpeg_downloader_calls(monkeypatch, tmp_path):
+    """Simulate AES-128 HLS when yt-dlp lacks native AES and prove FFmpegFD call count is strictly 0."""
+    from yt_dlp.dependencies import Cryptodome
+    from yt_dlp.downloader.external import ExternalFD, FFmpegFD
+
+    monkeypatch.setattr(Cryptodome, "AES", None, raising=False)
+    ffmpeg_real_dl = MagicMock(side_effect=AssertionError("FFmpegFD.real_download must never be called"))
+    ffmpeg_call_dl = MagicMock(side_effect=AssertionError("FFmpegFD._call_downloader must never be called"))
+    ext_real_dl = MagicMock(side_effect=AssertionError("ExternalFD.real_download must never be called"))
+    monkeypatch.setattr(FFmpegFD, "real_download", ffmpeg_real_dl)
+    monkeypatch.setattr(FFmpegFD, "_call_downloader", ffmpeg_call_dl)
+    monkeypatch.setattr(ExternalFD, "real_download", ext_real_dl)
+
+    aes_key_url = "https://v1.pinimg.com/videos/iht/hls/11/22/33/aes128.key"
+    aes_m3u8 = (
+        b"#EXTM3U\n"
+        b"#EXT-X-VERSION:3\n"
+        b"#EXT-X-TARGETDURATION:4\n"
+        + f'#EXT-X-KEY:METHOD=AES-128,URI="{aes_key_url}"\n'.encode("utf-8")
+        + b"#EXTINF:4.0,\n"
+        b"112233abcdef_000.ts\n"
+        b"#EXT-X-ENDLIST\n"
+    )
+
+    def handle_aes_request(self, method, url, **kwargs):
+        assert kwargs.get("allow_redirects") is False
+        if url.startswith("https://www.pinterest.com/resource/PinResource/get/"):
+            payload = json.dumps(
+                {
+                    "resource_response": {
+                        "data": {
+                            "id": PIN_VIDEO_ID,
+                            "title": "Encrypted HLS Pin",
+                            "domain": "Uploaded by user",
+                            "videos": {
+                                "video_list": {
+                                    "V_HLSV4": {"url": SAMPLE_HLS_CDN, "duration": 4000}
+                                }
+                            },
+                        }
+                    }
+                }
+            ).encode("utf-8")
+            return _make_response(url, payload, content_type="application/json")
+        if url == SAMPLE_HLS_CDN:
+            return _make_response(url, aes_m3u8, content_type="application/vnd.apple.mpegurl")
+        raise AssertionError(f"Key or segment must never be fetched after fail-fast: {url}")
+
+    monkeypatch.setattr(requests.Session, "request", handle_aes_request)
+    monkeypatch.setattr(
+        requests.Session,
+        "get",
+        lambda self, url, **kw: handle_aes_request(self, "GET", url, **kw),
+    )
+
+    # 1. Blocked during extract() via real YoutubeDL / manifest inspection
+    _mock_gallery_dl(monkeypatch, _video_gallery_messages(media_url="ytdl:" + SAMPLE_HLS_CDN))
+    with pytest.raises(ExtractionError, match="external FFmpeg network downloader is forbidden"):
+        PinterestDriver().extract(PIN_VIDEO_URL)
+
+    # 2. Blocked during download_primary() via real YoutubeDL (even without manifest_urls hint)
+    hls_asset = TargetAsset(
+        filename="content.mp4",
+        url=PIN_VIDEO_URL,
+        download_strategy="ytdlp",
+        download_options={"source_url": PIN_VIDEO_URL, "pin_id": PIN_VIDEO_ID, "format": "bv*+ba/b"},
+    )
+    with pytest.raises(DownloadError, match="forbidden"):
+        PinterestDriver().download_primary(hls_asset, tmp_path / "aes_out.mp4", max_bytes=10 * 1024 * 1024)
+
+    # 3. Defense-in-depth: even if _has_ytdlp_native_aes were mocked True so HlsFD itself tried
+    # to delegate to FFmpegFD(self.ydl, self.params), ExternalFD.__init__ guard aborts before real_download!
+    monkeypatch.setattr(PinterestDriver, "_has_ytdlp_native_aes", staticmethod(lambda: True))
+    with pytest.raises(DownloadError, match="FFmpegFD and external network downloaders are forbidden"):
+        PinterestDriver().download_primary(hls_asset, tmp_path / "aes_out2.mp4", max_bytes=10 * 1024 * 1024)
+
+    assert ffmpeg_real_dl.call_count == 0
+    assert ffmpeg_call_dl.call_count == 0
+    assert ext_real_dl.call_count == 0
+    assert not (tmp_path / "aes_out.mp4").exists()
+    assert not (tmp_path / "aes_out2.mp4").exists()
+
+
+def test_audio_only_codeless_direct_mp4_succeeds_without_extm3u_error(
+    monkeypatch, tmp_path, media_samples
+):
+    """Codec-less direct MP4 (V_720P) under -a must never be parsed as an #EXTM3U playlist."""
+    import shutil
+
+    ffmpeg = shutil.which("ffmpeg")
+    assert ffmpeg is not None
+    vid_src = tmp_path / "v.mp4"
+    aud_src = tmp_path / "a.m4a"
+    muxed_mp4 = tmp_path / "muxed.mp4"
+    vid_src.write_bytes(media_samples[".mp4"])
+    aud_src.write_bytes(media_samples[".m4a"])
+    _REAL_SUBPROCESS_RUN(
+        [ffmpeg, "-v", "error", "-i", str(vid_src), "-i", str(aud_src), "-c", "copy", str(muxed_mp4)],
+        check=True,
+    )
+    muxed_bytes = muxed_mp4.read_bytes()
+
+    # Case A: Only codec-less direct MP4 (vcodec=None, acodec=None)
+    _mock_gallery_dl(monkeypatch, _video_gallery_messages(media_url=SAMPLE_MP4_CDN, ext="mp4"))
+    _mock_ytdlp(
+        monkeypatch,
+        info={
+            "id": PIN_VIDEO_ID,
+            "extractor_key": "Pinterest",
+            "title": "Audio From Direct MP4",
+            "formats": [
+                {
+                    "url": SAMPLE_MP4_CDN,
+                    "format_id": "V_720P",
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "width": 1080,
+                    "height": 1920,
+                }
+            ],
+        },
+    )
+    _mock_http_routes(
+        monkeypatch,
+        {
+            SAMPLE_MP4_CDN: lambda url, kw: _make_response(url, muxed_bytes, content_type="video/mp4"),
+        },
+    )
+
+    pkg_direct = PinterestDriver().extract(PIN_VIDEO_URL, audio_only=True)
+    assert pkg_direct.primary_asset.download_strategy == "http"
+    assert pkg_direct.primary_asset.url == SAMPLE_MP4_CDN
+
+    res = process_download(
+        PIN_VIDEO_URL,
+        output_dir=str(tmp_path / "audio_out"),
+        audio_only=True,
+        agent_mode=True,
+    )
+    assert res["status"] == "success"
+    assert Path(res["primary_asset"]).suffix in (".m4a", ".mp3")
+    assert res["verification"]["valid"] is True
+
+    # Case B: Both HLS (m3u8_native) AND codec-less direct MP4 (V_720P) under audio_only=True
+    _mock_gallery_dl(monkeypatch, _video_gallery_messages(media_url="ytdl:" + SAMPLE_HLS_CDN))
+    _mock_ytdlp(
+        monkeypatch,
+        info={
+            "id": PIN_VIDEO_ID,
+            "extractor_key": "Pinterest",
+            "title": "Audio Mixed Pool",
+            "formats": [
+                {
+                    "url": SAMPLE_HLS_CDN,
+                    "format_id": "V_HLSV4",
+                    "ext": "mp4",
+                    "protocol": "m3u8_native",
+                    "vcodec": "avc1",
+                    "acodec": "mp4a",
+                },
+                {
+                    "url": SAMPLE_MP4_CDN,
+                    "format_id": "V_720P",
+                    "ext": "mp4",
+                    "protocol": "https",
+                },
+            ],
+        },
+    )
+    _mock_http_routes(
+        monkeypatch,
+        {
+            SAMPLE_HLS_CDN: _make_response(SAMPLE_HLS_CDN, SAMPLE_VALID_M3U8, content_type="application/vnd.apple.mpegurl"),
+            SAMPLE_MP4_CDN: _make_response(SAMPLE_MP4_CDN, muxed_bytes, content_type="video/mp4"),
+        },
+    )
+
+    pkg_mixed = PinterestDriver().extract(PIN_VIDEO_URL, audio_only=True)
+    assert pkg_mixed.primary_asset.download_strategy == "ytdlp"
+    assert pkg_mixed.primary_asset.download_options["manifest_urls"] == [SAMPLE_HLS_CDN]
+
+
+def test_cli_verbose_batch_and_vault_outputs_never_leak_pinterest_query_or_passcodes(
+    monkeypatch, tmp_path, jpeg_bytes
+):
+    secret_pwd = "z9x8p7"
+    secret_q1 = "SECRET_PIN_QUERY_111"
+    secret_q2 = "SECRET_BOARD_QUERY_222"
+    secret_frag = "SECRET_FRAG_333"
+
+    _mock_gallery_dl(monkeypatch, _image_gallery_messages())
+    _mock_http_routes(
+        monkeypatch,
+        {
+            SAMPLE_IMAGE_CDN: lambda url, kw: _make_response(url, jpeg_bytes, content_type="image/jpeg"),
+        },
+    )
+
+    dirty_pin = (
+        f"分享好图 提取码: {secret_pwd} "
+        f"https://jp.pinterest.com/pin/{PIN_IMAGE_ID}/?invite_code={secret_q1}#{secret_frag}"
+    )
+    dirty_board = (
+        f"整板分享 密码: {secret_pwd} "
+        f"https://www.pinterest.com/g1952849/test-/?invite_code={secret_q2}#{secret_frag}"
+    )
+
+    runner = CliRunner()
+    # 1. Batch --json + --vault output
+    vault_dir = tmp_path / "vault"
+    out_dir = tmp_path / "batch_out"
+    batch_res = runner.invoke(
+        main,
+        [dirty_pin, dirty_board, "-o", str(out_dir), "--vault", str(vault_dir), "--json"],
+    )
+    assert batch_res.exit_code == 0, batch_res.output
+    for secret in (secret_pwd, secret_q1, secret_q2, secret_frag):
+        assert secret not in batch_res.output
+
+    batch_data = json.loads(batch_res.output)
+    assert batch_data["results"][0]["target"] == PIN_IMAGE_URL
+    assert batch_data["results"][1]["target"] == "https://www.pinterest.com/g1952849/test-/"
+
+    vault_notes = list(vault_dir.rglob("*.md"))
+    assert vault_notes
+    for note in vault_notes:
+        note_text = note.read_text(encoding="utf-8")
+        for secret in (secret_pwd, secret_q1, secret_q2, secret_frag):
+            assert secret not in note_text
+
+    # 2. Human verbose (-v) output
+    verbose_res = runner.invoke(
+        main,
+        [dirty_pin, "-o", str(tmp_path / "verbose_out"), "-v", "--force"],
+    )
+    assert verbose_res.exit_code == 0, verbose_res.output
+    for secret in (secret_pwd, secret_q1, secret_frag):
+        assert secret not in verbose_res.output

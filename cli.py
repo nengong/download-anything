@@ -61,6 +61,19 @@ def _extract_audio_from_video(video_path: Path, reserved_names=None) -> Optional
                 continue
     return None
 
+def _redact_cli_target_for_display(raw_text: str, router: Optional[Router] = None) -> str:
+    """Redact raw share text, passcodes, and query/fragment tokens for drivers that provide redact_url."""
+    active_router = router or Router(get_default_drivers())
+    cleaned = active_router.clean_input(raw_text)
+    for drv in active_router.drivers:
+        if drv.can_handle(cleaned.url):
+            redact_fn = getattr(drv, "redact_url", None)
+            if callable(redact_fn):
+                return redact_fn(cleaned.url)
+            break
+    return raw_text
+
+
 def process_download(
     target_text: str,
     output_dir: Optional[str] = None,
@@ -94,7 +107,14 @@ def process_download(
         or os.getenv("DA_VAULT_PATH")
     )
     if not check and not force and not has_postprocessing:
-        cached = AssetIndexDB.query(prelim_clean.url, variant=cache_variant) or AssetIndexDB.query(target_text, variant=cache_variant)
+        lookup_url = prelim_clean.url
+        for drv in router.drivers:
+            if drv.can_handle(prelim_clean.url) and callable(getattr(drv, "redact_url", None)):
+                lookup_url = drv.redact_url(prelim_clean.url)
+                break
+        cached = AssetIndexDB.query(lookup_url, variant=cache_variant) or (
+            AssetIndexDB.query(target_text, variant=cache_variant) if lookup_url == prelim_clean.url else None
+        )
         if cached:
             if not agent_mode:
                 console.print(Panel(
@@ -111,10 +131,15 @@ def process_download(
     clean_input = prelim_clean
 
     if not agent_mode and verbose:
+        display_clean_url = (
+            driver.redact_url(clean_input.url)
+            if callable(getattr(driver, "redact_url", None))
+            else clean_input.url
+        )
         console.print(f"[dim][*] Detected Driver: [bold]{driver.name}[/bold] ({driver.category})[/dim]")
-        console.print(f"[dim][*] Clean URL: {clean_input.url}[/dim]")
+        console.print(f"[dim][*] Clean URL: {display_clean_url}[/dim]")
         if clean_input.password:
-            console.print(f"[dim][*] Passcode: {clean_input.password}[/dim]")
+            console.print("[dim][*] Passcode: [redacted][/dim]")
 
     # Extract assets with optional audio_only hint and preferred language
     package = driver.extract(
@@ -389,7 +414,8 @@ def process_download(
         extracted_files = []
         if auto_unzip and Unpacker.is_archive(dest_file):
             if not agent_mode:
-                console.print(f"[dim cyan]📦 检测到压缩归档，正在自动解压提取 (密码: {clean_input.password or '无'})...[/dim cyan]")
+                pwd_state = "已提供" if clean_input.password else "无"
+                console.print(f"[dim cyan]📦 检测到压缩归档，正在自动解压提取 (密码: {pwd_state})...[/dim cyan]")
             extract_dest = base_dir / f"extracted_{clean_title}"
             extracted_files = Unpacker.unpack(
                 archive_path=dest_file,
@@ -419,6 +445,12 @@ def process_download(
         if companion_files:
             sidecar_dict["companion_files"] = companion_files
 
+        effective_source_url = (
+            package.original_url
+            if (callable(getattr(driver, "redact_url", None)) and package.original_url)
+            else clean_input.url
+        )
+
         # 10. Downstream Personal Knowledge-Base Sync (Obsidian & Notion)
         obsidian_note = None
         if vault or os.getenv("OBSIDIAN_VAULT_PATH") or os.getenv("DA_VAULT_PATH"):
@@ -428,7 +460,7 @@ def process_download(
                     vault_path=vault,
                     title=package.title,
                     platform=package.platform,
-                    original_url=clean_input.url
+                    original_url=effective_source_url
                 )
             except Exception as exc:
                 obsidian_note = None
@@ -448,7 +480,7 @@ def process_download(
                     title=package.title,
                     markdown_body=package.raw_markdown or package.metadata.get("sidecar_text", "") or package.metadata.get("description", ""),
                     platform=package.platform,
-                    original_url=clean_input.url,
+                    original_url=effective_source_url,
                     cover_url=package.assets[1].url if len(package.assets) > 1 else None
                 )
             except Exception as exc:
@@ -498,8 +530,13 @@ def process_download(
                     details["cleanup_error"] = str(exc)
                     active_error.details = details
             if result is not None and result["status"] == "success":
+                record_url = (
+                    package.original_url
+                    if (callable(getattr(driver, "redact_url", None)) and package.original_url)
+                    else clean_input.url
+                )
                 AssetIndexDB.record(
-                    url=clean_input.url, platform=package.platform, title=package.title,
+                    url=record_url, platform=package.platform, title=package.title,
                     output_dir=base_dir, primary_file=dest_file, size_bytes=downloaded_size,
                     sidecars=sidecar_dict, variant=cache_variant,
                     manifest=[{"path": str(path.resolve()), "size": path.stat().st_size}
@@ -596,7 +633,8 @@ def main(
             try:
                 clip = subprocess.check_output(["pbpaste"], text=True, timeout=1).strip()
                 if clip and ("http://" in clip or "https://" in clip or re.search(r"\b[0-9a-fA-F]{32}\b", clip) or re.search(r"\b[0-9]{4}\.[0-9]{4,5}\b", clip)):
-                    console.print(f"[dim cyan]📋 Detected input from clipboard:[/dim cyan] [dim]{clip[:80]}...[/dim]")
+                    preview_clip = _redact_cli_target_for_display(clip)
+                    console.print(f"[dim cyan]📋 Detected input from clipboard:[/dim cyan] [dim]{preview_clip[:80]}...[/dim]")
                     targets_list.append(clip)
             except Exception:
                 pass
@@ -682,9 +720,11 @@ def main(
     partial_count = 0
     total = len(targets_list)
 
+    batch_router = Router(get_default_drivers())
     for idx, target in enumerate(targets_list, 1):
+        display_target = _redact_cli_target_for_display(target, router=batch_router)
         if not agent_mode:
-            console.print(f"\n[bold cyan]─── [{idx}/{total}] Processing: {target[:60]}... ───[/bold cyan]")
+            console.print(f"\n[bold cyan]─── [{idx}/{total}] Processing: {display_target[:60]}... ───[/bold cyan]")
         try:
             item_res = process_download(
                 target_text=target,
@@ -702,7 +742,7 @@ def main(
                 notion=notion,
                 lang=lang
             )
-            item_res["target"] = target
+            item_res["target"] = display_target
             results.append(item_res)
             if item_res["status"] == "partial":
                 partial_count += 1
@@ -713,7 +753,7 @@ def main(
         except Exception as e:
             err_dict = {
                 "status": "error",
-                "target": target,
+                "target": display_target,
                 "error_type": type(e).__name__,
                 "message": str(e)
             }
