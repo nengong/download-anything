@@ -106,6 +106,25 @@ def test_default_drivers_do_not_hijack_non_book_identifiers():
     driver, _ = full_router.route("哲学谈话录")
     assert driver.name == "shadow_library"
 
+
+def test_pinterest_urls_and_share_texts_route_to_pinterest_driver():
+    full_router = Router(get_default_drivers())
+
+    dirty_pin = "快来看这个设计灵感 https://jp.pinterest.com/pin/858146903966145189/?invite_code=abc#related 值得收藏"
+    driver, cleaned = full_router.route(dirty_pin)
+    assert driver.name == "pinterest"
+    assert cleaned.url == "https://jp.pinterest.com/pin/858146903966145189/?invite_code=abc#related"
+
+    for scoped_url in (
+        "https://www.pinterest.com/pin/664281013778109217/",
+        "https://www.pinterest.co.uk/pin/858146903966145189/",
+        "https://www.pinterest.com/g1952849/test-/",
+        "https://www.pinterest.com/search/pins/?q=origami",
+        "https://pin.it/abc123",
+    ):
+        matched_driver, _ = full_router.route(scoped_url)
+        assert matched_driver.name == "pinterest", scoped_url
+
 def test_unsupported_url(router):
     with pytest.raises(UrlNotSupportedError):
         router.route("https://unsupported-unknown-domain-xyz.com/file")

@@ -50,6 +50,10 @@ da "51860b9694a6d153c4c305dcf3b9e10d" --json
 # 下载小宇宙或 Apple Podcasts 播客单集
 da "https://www.xiaoyuzhoufm.com/episode/..." --json
 
+# 预检或下载 Pinterest 公开单图 / 单原生视频 Pin（不含 Board 整板或私密图板）
+da "https://www.pinterest.com/pin/858146903966145189/" --check --json
+da "https://www.pinterest.com/pin/858146903966145189/" --json
+
 # 本地音频转 MP3
 da "/path/to/audio.ncm" --json
 da "/path/to/audio.flac" --json
@@ -87,4 +91,5 @@ da "/path/to/audio.flac" --json
 - `VerificationError`：主文件格式、媒体结构或字节长度校验未通过（音视频校验需安装 `ffprobe`）。
 - `FileTooLargeError`：下载文件或解压归档超过大小/成员数限制。
 - `CloudDriveError`：网盘分享访问、临时转存或目录清理异常（清理异常详情见 `details.cleanup_error`）。
-- `ExtractionError`：页面解析失败、ZIP 密码不匹配或压缩包格式需要加 `--no-unzip` 保留原包。
+- `ExtractionError`：页面解析失败、目标超出平台支持边界（例如 Pinterest 仅支持公开单图/单原生视频 Pin，传入 Board 整板、私密图板、用户/搜索页、`pin.it` 短链、混合/多页 Story Pin 或外部嵌入视频时明确拒绝）、ZIP 密码不匹配或压缩包格式需要加 `--no-unzip` 保留原包。
+- `AccessDeniedError`（`ExtractionError` 子类）：遇到 401/403/429 限流、登录墙或人机验证挑战时立即停止且不执行重试或绕过。

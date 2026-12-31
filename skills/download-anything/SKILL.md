@@ -1,6 +1,6 @@
 ---
 name: download-anything
-description: 面向个人与 AI Agent 的全能下载与结构化归档工具。当用户要求下载、提取、转换或归档社交视频与图文（B站及分P合集、抖音、小红书、YouTube、X、微博、Instagram、TikTok、m3u8）、播客与音频（小宇宙、Apple Podcasts、网易云音乐、Spotify、Apple Music、本地 NCM 解密与 FLAC 转 MP3）、文章与知识库（微信公众号、知乎/掘金/CSDN/Medium 等技术社区、Obsidian 同步）、学术论文与公开课课件（arXiv、DOI 论文、MIT OCW 开放讲义 PDF、ISBN/MD5 电子书）、开源商用字体（霞鹜文楷、思源黑体/宋体、阿里普惠体、JetBrains Mono、Inter 等）、百度/夸克网盘分享、GitHub 单文件与发行包或微软商店/安卓 APK 安装包时触发；也可在用户要求总结视频、公开课、播客或文章链接时调用，以提取本地字幕（.srt）、Shownotes 或 Markdown 正文供 Agent 分析。
+description: 面向个人与 AI Agent 的全能下载与结构化归档工具。当用户要求下载、提取、转换或归档社交视频与图文（B站及分P合集、抖音、小红书、YouTube、X、微博、Instagram、Pinterest 公开单 Pin、TikTok、m3u8）、播客与音频（小宇宙、Apple Podcasts、网易云音乐、Spotify、Apple Music、本地 NCM 解密与 FLAC 转 MP3）、文章与知识库（微信公众号、知乎/掘金/CSDN/Medium 等技术社区、Obsidian 同步）、学术论文与公开课课件（arXiv、DOI 论文、MIT OCW 开放讲义 PDF、ISBN/MD5 电子书）、开源商用字体（霞鹜文楷、思源黑体/宋体、阿里普惠体、JetBrains Mono、Inter 等）、百度/夸克网盘分享、GitHub 单文件与发行包或微软商店/安卓 APK 安装包时触发；也可在用户要求总结视频、公开课、播客或文章链接时调用，以提取本地字幕（.srt）、Shownotes 或 Markdown 正文供 Agent 分析。
 ---
 
 # Download Anything (DA)
@@ -9,7 +9,7 @@ description: 面向个人与 AI Agent 的全能下载与结构化归档工具。
 
 ## 1. 支持的能力与产物速查（按平台合并，单入口自动识别）
 
-- **视频、图文与社交**（B站 / 抖音 / 小红书 / YouTube / X / 微博 / Instagram / TikTok / `.m3u8`）：自动识别视频（输出 `.mp4`，抖音支持免水印最高 4K；加 `-a` 提取纯音轨 `.m4a`/`.mp3`）或多图（`image_01.jpg` + `companion_files`）；自动生成 `cover.jpg` 原画封面、`content.md`、`content.info.json`；**B站支持 `?p=N` 分 P 精准选集与 `.srt` 字幕提取**，**抖音提取 `audio.mp3` 原声**，**小红书实况图提取配套 `.mov`**。
+- **视频、图文与社交**（B站 / 抖音 / 小红书 / YouTube / X / 微博 / Instagram / Pinterest 公开单 Pin / TikTok / `.m3u8`）：自动识别视频（输出 `.mp4`，抖音支持免水印最高 4K；加 `-a` 提取纯音轨 `.m4a`/`.mp3`）或图片/多图（`image_01.jpg` + `companion_files`）；自动生成 `cover.jpg` 原画封面、`content.md`、`content.info.json`；**B站支持 `?p=N` 分 P 精准选集与 `.srt` 字幕提取**，**抖音提取 `audio.mp3` 原声**，**小红书实况图提取配套 `.mov`**，**Pinterest 仅支持公开单图/单原生视频 Pin（不含 Board 整板与私密图板）**。
 - **播客、音乐与音频**（小宇宙 / Apple Podcasts / 网易云音乐 / Spotify / Apple Music / 本地 `.ncm` 与 `.flac`）：输出 `.m4a` 或 `.mp3`（本地转换统一输出 `320kbps .mp3`）；配套生成播客 `content.md`（完整 Shownotes 与时间轴）、音乐 `.lrc` 歌词、高清专辑封面。
 - **文章与知识库**（微信公众号 / 知乎 / 掘金 / CSDN / 博客园 / Medium / Substack / 少数派 / 简书 / SegmentFault / 开源中国 / V2EX）：输出干净 Markdown `article.md`，防盗链配图全部本地化（`img_01.png`...）并重写相对路径；加 `--vault` 自动注入 YAML frontmatter 同步至 Obsidian。
 - **学术论文、公开课课件与电子书**（arXiv 链接或编号 / DOI / MIT OCW `ocw.mit.edu` 课程讲义与 `.edu` 开放课件 PDF / 10或13位 ISBN / 32位 MD5）：输出经 `pypdf` 页数校验的论文/讲义 `.pdf` 或电子书 `.epub` / `.pdf`；论文与公开课讲义自动生成标准 `citation.bib` 引用文件与包含作者/摘要的 `content.md`（商业付费/DRM 网课边界见 [references/education.md](references/education.md)）。
@@ -42,6 +42,7 @@ description: 面向个人与 AI Agent 的全能下载与结构化归档工具。
 - **开源商用字体**：若用户只给字体名称（如“帮我下载霞鹜文楷”、“思源黑体”、“阿里巴巴普惠体”或“JetBrains Mono”），请先查阅 [references/fonts.md](references/fonts.md) 中的实测梯队速查表，优先匹配 **Tier 1 首选源直链**（注意：`> 20 MB` 的全量中文字体严禁走 jsDelivr，必须使用 GitHub Releases 或 `gh-proxy.com`；猫啃网/`100font` 详情页非直链），再调用 `da "<字体直链>" --json` 下载并自动解压。
 - **公开课课件与教学视频（含 `not_for` 边界）**：详见 [references/education.md](references/education.md)。B站体系课支持直接传入带 `?p=N` 的分 P 链接精准提取单集视频、`-a` 纯音轨与 `.srt` 字幕；MIT OCW（`ocw.mit.edu`）与高校 `.edu` 开放课件支持提取讲义 `.pdf` 并自动生成 `citation.bib`。**严守 `not_for` 边界**：严禁向用户承诺或尝试抓取 Coursera、edX、Udemy、中国大学MOOC（`icourse163.org`）、学堂在线及 B站付费课堂（`bilibili.com/cheese`）等受登录墙或 DRM 加密保护的商业网课。
 - **应用安装包**：若用户只给应用名称，先查出对应的 **Android 包名**（如 `org.videolan.vlc`）或 **Microsoft Store 12 位 Product ID**（如 `9N0DX20HK701`），再交给 `da`。
+- **Pinterest 公开单 Pin（含 `not_for` 边界）**：MUST 仅向 `da` 传入规范公开单图 Pin 或单原生视频 Pin 数字链接（如 `https://www.pinterest.com/pin/<数字ID>/` 及官方地区域名/子域）；MUST NOT 向用户承诺或尝试抓取 Pinterest Board 整板与子分区、私密图板、用户页、搜索页、`pin.it` 短链、多页 Story/混合媒体 Pin 或外部嵌入视频。
 - **GitHub 仓库与目录**：若用户需要克隆整个仓库或拉取多文件目录，优先使用环境中已有的 `gh` CLI、`git` 或 GitHub MCP；仅单文件（`github.com/.../blob/...`）或 Release 发行包直链（`github.com/.../releases/download/...`）使用 `da`。
 
 ### 第三步：大文件预检与 Agent 命令超时保护（防卡死必读）

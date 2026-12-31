@@ -19,8 +19,8 @@ DEPENDENCY_SPEC = {
     "pypdf": ("pypdf>=4.2.0", "PDF 结构完整性与 EOF 签名验收", True),
     "cryptography": ("cryptography>=42.0.0", "跨平台 Chromium/Keychain 本地 Cookie 解密", True),
     "rookiepy": ("rookiepy>=0.4.0", "原生静默读取 Chrome/Safari 默认浏览器 Cookie（可选增强，缺省时自动回退本地 Cookie 库）", False),
-    "yt_dlp": ("yt-dlp>=2024.0.0", "YouTube/Twitter/Instagram 及通用 yt-dlp 兜底提取器", True),
-    "gallery_dl": ("gallery-dl>=1.32.19", "X/Instagram/微博图片提取后端", True),
+    "yt_dlp": ("yt-dlp>=2024.0.0", "YouTube/Twitter/Instagram/Pinterest 及通用 yt-dlp 兜底提取器", True),
+    "gallery_dl": ("gallery-dl>=1.32.19", "X/Instagram/微博/Pinterest 图片提取后端", True),
 }
 
 EXTERNAL_TOOLS = {

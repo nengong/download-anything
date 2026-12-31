@@ -29,6 +29,10 @@
 - **Instagram**
   - **支持输入**：`instagram.com/reel/...`、`instagram.com/p/...` 链接
   - **交付产物（自动识别 Reels 视频或 Carousel 多图）**：Reels 视频自动选轨合并 `.mp4` 与封面；多图帖配合本机已登录会话 Cookie（`DA_INSTAGRAM_COOKIE_FILE`）按顺序完整下载全部高清 `.jpg` 图片与帖子正文
+- **Pinterest（公开单 Pin）**
+  - **支持输入**：规范公开单 Pin 数字链接（`https://www.pinterest.com/pin/<数字ID>/` 及常见官方地区域名/子域，自动剥离分享参数与 `#related`）
+  - **交付产物（自动识别单图或单原生视频）**：公开单图 Pin 直接下载 `pinimg.com` HTTPS 原图（`.jpg` / `.png` / `.webp` / `.gif`，经 `Pillow` 校验）；公开单原生视频 Pin 优先官方直链或原生 HLS 输出 `.mp4`（支持 `-a` 提取纯音轨，经 `ffprobe` 校验）及可选 `cover.jpg`，同步生成 `content.md` / `content.info.json`
+  - **适用边界**：仅支持公开单图 Pin 与单原生视频 Pin；明确拒绝 Board 整板与子分区、私密图板、用户主页与动态、搜索页、`pin.it` 短链、多页 Story/混合媒体 Pin 及外部嵌入（如 YouTube/Vimeo）视频，遇 403/429/登录墙/挑战立即停止且不重试
 - **YouTube**
   - **支持输入**：`youtube.com/watch?v=...`、`youtu.be/...`、`youtube.com/shorts/...`
   - **交付产物**：自动选轨合并的声画同步 `.mp4` 视频、`cover.jpg` 封面、频道与简介元数据
