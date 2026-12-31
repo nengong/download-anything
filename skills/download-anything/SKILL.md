@@ -21,7 +21,7 @@ description: 面向个人与 AI Agent 的全能下载与结构化归档工具。
 ### 第一步：环境检查与安装确认（首次调用必检）
 在执行下载前，**先确认本机是否已安装 `da` 及其运行依赖，未安装时必须先询问用户确认，不要静默修改系统环境**：
 
-1. **定位可执行文件**：优先查找 `PATH` 中的 `da`（或 `dl`），若无则检查默认独立虚拟环境 `~/.download-anything/venv/bin/da`（Windows 为 `%USERPROFILE%\.download-anything\venv\Scripts\da.exe`）。
+1. **定位可执行文件**：优先查找 `PATH` 中的 `da`（或 `dl`），若无则检查默认独立虚拟环境 `~/.download-anything/venv/bin/da`（Windows 为 `%USERPROFILE%\.download-anything\venv\Scripts\da.exe`）；定位后 MAY 运行 `da --version` 核对当前 CLI 版本（`1.1.0`）。
 2. **未安装 `da` 或缺少 Python 3.10+ 时（先询问用户）**：
    - 若上述路径均不存在，先检查本机是否有 `python3`（需 `3.10` 及以上版本；注意 macOS 系统自带 `python3` 常为 `3.9`）。
    - **主动向用户询问确认**：告知用户本机尚未初始化 `da` 运行环境（或缺少 Python 3.10+），询问是否允许运行本 Skill 目录下的安装脚本 `python3 <Skill目录>/scripts/install.py`（若无 Python 3.10+，脚本可通过 `uv` 下载独立的 Python 3.12 并创建 `~/.download-anything/venv` 隔离环境，不污染系统 Python）。**待用户同意后**，再执行 `python3 <Skill目录>/scripts/install.py --yes`。

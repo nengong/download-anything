@@ -374,3 +374,27 @@ def test_skill_frontmatter_is_distributable():
     assert not any(char in frontmatter["description"] for char in "<>")
     assert "/Users/" not in text
     assert (root / "skills/download-anything/scripts/install.py").is_file()
+
+
+def test_release_version_consistency_and_cli_version_flag():
+    import re
+    import cli
+
+    root = Path(__file__).resolve().parents[1]
+    pyproject_text = (root / "pyproject.toml").read_text(encoding="utf-8")
+    project_version = re.search(r'^version = "([^"]+)"$', pyproject_text, re.M).group(1)
+    installer_text = (root / "skills/download-anything/scripts/install.py").read_text(encoding="utf-8")
+    skill_version = re.search(r'^SKILL_VERSION = "([^"]+)"$', installer_text, re.M).group(1)
+    skill_doc = (root / "skills/download-anything/SKILL.md").read_text(encoding="utf-8")
+    cli_ref_doc = (root / "skills/download-anything/references/cli.md").read_text(encoding="utf-8")
+
+    assert project_version == "1.1.0"
+    assert cli.__version__ == project_version
+    assert skill_version == project_version
+    assert project_version in skill_doc
+    assert project_version in cli_ref_doc
+
+    res = CliRunner().invoke(main, ["--version"])
+    assert res.exit_code == 0
+    assert project_version in res.output
+

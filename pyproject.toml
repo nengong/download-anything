@@ -7,7 +7,7 @@ testpaths = ["tests"]
 
 [project]
 name = "download-anything"
-version = "1.0.2"
+version = "1.1.0"
 description = "High-density micro-asset (<500MB) extraction and offline archiving hub"
 readme = "README.md"
 requires-python = ">=3.10"

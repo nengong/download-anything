@@ -34,6 +34,8 @@ from core.path_resolver import create_task_directory, reserve_asset_path
 from drivers import get_default_drivers
 from drivers.base import AssetPackage, TargetAsset
 
+__version__ = "1.1.0"
+
 console = Console()
 err_console = Console(stderr=True)
 
@@ -619,6 +621,7 @@ def _ensure_utf8_output():
 
 
 @click.command(context_settings=dict(help_option_names=["-h", "--help"]))
+@click.version_option(version=__version__, prog_name="da")
 @click.argument("targets", nargs=-1)
 @click.option("-i", "--input-file", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Batch download URLs from a file (one per line)")
 @click.option("-o", "--output-dir", help="Output directory path (default: ~/Downloads/DA/<folder>)")
@@ -711,7 +714,7 @@ def main(
     # Output banner for Human mode
     if not agent_mode and not check:
         console.print(Panel.fit(
-            "[bold cyan]Download Anything[/bold cyan] [dim](DA v1.0.2)[/dim]\n"
+            f"[bold cyan]Download Anything[/bold cyan] [dim](DA v{__version__})[/dim]\n"
             f"[dim]Universal Micro-Asset Extraction Hub ({len(targets_list)} target{'s' if len(targets_list) > 1 else ''})[/dim]",
             border_style="cyan"
         ))

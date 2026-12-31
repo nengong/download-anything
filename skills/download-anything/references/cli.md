@@ -19,6 +19,7 @@
 | `--no-sidecar` | 不生成伴生 `.info.json`、Markdown 或 `.lrc` 歌词文件 |
 | `--json` | 输出机器可读 JSON 结果，下载时抑制进度条 |
 | `-v, --verbose` | 输出详细诊断信息 |
+| `--version` | 输出当前 CLI 版本号（如 `da, version 1.1.0`）并退出 |
 | `doctor [--fix] [--json]` | 检查运行环境与依赖；`--fix` 自动安装缺失的 Python 包（官方源超时自动切换国内镜像） |
 | `login PLATFORM [--json]` | 从本机已登录浏览器或客户端提取目标平台 Cookie 并保存 |
 

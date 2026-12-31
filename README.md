@@ -54,10 +54,11 @@
 每个主流场景一条命令，直接把 App 分享口令、链接、DOI、ISBN、包名/Product ID 或本地音频路径交给 `da`：
 
 ```bash
-# 1. 视频、多图与分P公开课（B站含 ?p=N 分集 / 抖音 / 小红书 / YouTube / X，自动提取封面/字幕/原声）
+# 1. 视频、多图与分P公开课（B站含 ?p=N 分集 / 抖音 / 小红书 / Pinterest 公开单 Pin / YouTube / X，自动提取封面/字幕/原声）
 da "https://www.bilibili.com/video/BV11s41167h6?p=2" --json
 da "复制打开抖音，看看【示例作品】https://v.douyin.com/iABC123/" --json
 da "https://www.xiaohongshu.com/explore/654321abcdef" --json
+da "https://www.pinterest.com/pin/858146903966145189/" --json
 
 # 2. 播客、音乐与本地加密音频（小宇宙 / Apple Podcasts / 网易云 .ncm 解密 / .flac 转 MP3）
 da "https://www.xiaoyuzhoufm.com/episode/65f..." --json
@@ -93,6 +94,7 @@ da "9N0DX20HK701" --json
 
 ```bash
 python3 skills/download-anything/scripts/install.py
+~/.download-anything/venv/bin/da --version
 ~/.download-anything/venv/bin/da doctor --json
 ```
 
