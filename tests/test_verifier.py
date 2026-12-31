@@ -2,6 +2,11 @@
 Unit Tests for Content Integrity Verifier
 """
 import io
+import json
+import locale
+import shutil
+import subprocess
+from unittest.mock import patch
 import zipfile
 from pathlib import Path
 from PIL import Image
@@ -157,4 +162,248 @@ def test_verify_font_magic_bytes_and_jsdelivr_limit_trap(tmp_path):
     res_trap = Verifier.verify(trap_file)
     assert not res_trap.valid
     assert "corrupted_font" in res_trap.detected_type
+
+
+def _patch_cp936_text_encoding(monkeypatch) -> bool:
+    """Simulate Windows Simplified Chinese (GBK/cp936) default subprocess text decoding."""
+    has_hook = hasattr(subprocess, "_text_encoding")
+    monkeypatch.setattr(subprocess, "_text_encoding", lambda: "cp936", raising=False)
+    monkeypatch.setattr(locale, "getencoding", lambda: "cp936", raising=False)
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "cp936")
+    return has_hook
+
+
+def test_verify_mp4_chinese_and_emoji_title_under_cp936(tmp_path, monkeypatch):
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        pytest.skip("FFmpeg and ffprobe are required for real-media integration tests")
+
+    mp4_file = tmp_path / "中文视频_🎬.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-v", "error", "-f", "lavfi", "-i",
+            "color=black:size=32x32:duration=0.3", "-c:v", "mpeg4",
+            "-metadata", "title=中文标题🎬🎧测试",
+            str(mp4_file),
+        ],
+        check=True,
+    )
+    probe_cmd = [
+        ffprobe, "-v", "error", "-count_packets", "-show_streams", "-show_format",
+        "-of", "json", str(mp4_file),
+    ]
+    raw_stdout = subprocess.run(probe_cmd, capture_output=True, check=True).stdout
+    with pytest.raises(UnicodeDecodeError):
+        raw_stdout.decode("cp936")
+
+    has_hook = _patch_cp936_text_encoding(monkeypatch)
+    if has_hook:
+        with pytest.raises(UnicodeDecodeError):
+            subprocess.run(probe_cmd, capture_output=True, text=True)
+
+    res = Verifier.verify(mp4_file)
+    assert res.valid, res.error_message
+    assert res.detected_type == "video/mp4"
+    assert res.size_bytes == mp4_file.stat().st_size
+    assert res.details["level"] == "media-structure"
+    assert res.details["duration_seconds"] > 0
+    assert res.details["stream_count"] == 1
+    assert res.details["has_audio"] is False
+
+
+def test_verify_mp3_audio_valid(tmp_path, media_samples, monkeypatch):
+    _patch_cp936_text_encoding(monkeypatch)
+    mp3_file = tmp_path / "sample.mp3"
+    mp3_file.write_bytes(media_samples[".mp3"])
+
+    res = Verifier.verify(mp3_file)
+    assert res.valid, res.error_message
+    assert res.detected_type == "audio/mp3"
+    assert res.size_bytes == len(media_samples[".mp3"])
+    assert res.details["level"] == "media-structure"
+    assert res.details["duration_seconds"] > 0
+    assert res.details["stream_count"] == 1
+    assert res.details["has_audio"] is True
+
+
+def test_verify_webm_audio_only_promoted_to_audio(tmp_path, media_samples, monkeypatch):
+    _patch_cp936_text_encoding(monkeypatch)
+    webm_file = tmp_path / "audio_only.webm"
+    webm_file.write_bytes(media_samples[".webm"])
+
+    res = Verifier.verify(webm_file)
+    assert res.valid, res.error_message
+    assert res.detected_type == "audio/webm"
+    assert res.size_bytes == len(media_samples[".webm"])
+    assert res.details["level"] == "media-structure"
+    assert res.details["duration_seconds"] > 0
+    assert res.details["stream_count"] == 1
+    assert res.details["has_audio"] is True
+
+
+def test_verify_media_corrupted_stream_rejected(tmp_path, media_samples):
+    corrupted_mp4 = tmp_path / "corrupted.mp4"
+    corrupted_mp4.write_bytes(media_samples[".mp4"][:48] + b"\xff\x00\xfe\x01" * 16)
+
+    res = Verifier.verify(corrupted_mp4)
+    assert not res.valid
+    assert res.detected_type == "corrupted_video"
+    assert res.error_message == "ffprobe reported invalid or truncated media"
+
+
+@pytest.mark.parametrize("ext,codec_type,expected_detected,expected_msg", [
+    ("mp4", "video", "corrupted_video", "No readable video packets"),
+    ("mp3", "audio", "corrupted_audio", "No readable audio packets"),
+])
+def test_verify_media_zero_packets_rejected(tmp_path, ext, codec_type, expected_detected, expected_msg):
+    media_file = tmp_path / f"empty_packets.{ext}"
+    media_file.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    payload = json.dumps({
+        "streams": [{"codec_type": codec_type, "nb_read_packets": "0", "duration": "1.0"}],
+        "format": {"format_name": "mov,mp4" if ext == "mp4" else "mp3", "duration": "1.0"},
+    }).encode("utf-8")
+    completed = subprocess.CompletedProcess(args=["ffprobe"], returncode=0, stdout=payload, stderr=b"")
+
+    with patch("core.verifier.shutil.which", return_value="/usr/bin/ffprobe"), \
+         patch("core.verifier.subprocess.run", return_value=completed) as run_mock:
+        res = Verifier.verify(media_file)
+
+    assert "text" not in run_mock.call_args.kwargs
+    assert "encoding" not in run_mock.call_args.kwargs
+    assert run_mock.call_args.kwargs.get("capture_output") is True
+    assert not res.valid
+    assert res.detected_type == expected_detected
+    assert res.error_message == expected_msg
+
+
+def test_verify_media_nonzero_returncode_rejected(tmp_path):
+    media_file = tmp_path / "broken_exit.mp4"
+    media_file.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    valid_looking_stdout = json.dumps({
+        "streams": [{"codec_type": "video", "nb_read_packets": "10", "duration": "1.0"}],
+        "format": {"format_name": "mov,mp4", "duration": "1.0"},
+    }).encode("utf-8")
+    completed = subprocess.CompletedProcess(
+        args=["ffprobe"], returncode=1, stdout=valid_looking_stdout, stderr=b""
+    )
+
+    with patch("core.verifier.shutil.which", return_value="/usr/bin/ffprobe"), \
+         patch("core.verifier.subprocess.run", return_value=completed):
+        res = Verifier.verify(media_file)
+
+    assert not res.valid
+    assert res.detected_type == "corrupted_video"
+    assert res.error_message == "ffprobe reported invalid or truncated media"
+
+
+@pytest.mark.parametrize("whitespace_stderr", [b"", b"   \r\n\t  "])
+def test_verify_media_whitespace_stderr_allows_valid_json_bytes(tmp_path, whitespace_stderr):
+    media_file = tmp_path / "clean.mp4"
+    media_file.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    payload = json.dumps(
+        {
+            "streams": [{"codec_type": "video", "nb_read_packets": "9", "duration": "0.30"}],
+            "format": {
+                "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+                "duration": "0.30",
+                "tags": {"title": "中文标题🎬"},
+            },
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    completed = subprocess.CompletedProcess(
+        args=["ffprobe"], returncode=0, stdout=payload, stderr=whitespace_stderr
+    )
+
+    with patch("core.verifier.shutil.which", return_value="/usr/bin/ffprobe"), \
+         patch("core.verifier.subprocess.run", return_value=completed):
+        res = Verifier.verify(media_file)
+
+    assert res.valid, res.error_message
+    assert res.detected_type == "video/mp4"
+    assert res.details["duration_seconds"] == pytest.approx(0.30)
+
+
+@pytest.mark.parametrize("nonempty_stderr", [
+    b"[mov,mp4,m4a,3gp,3g2,mj2 @ 0x1] moov atom not found\n",
+    b" \xcf\xb5\xcd\xb3\xb4\xed\xce\xf3\xff\xfe\r\n ",
+])
+def test_verify_media_nonempty_stderr_rejected_without_decode_error(tmp_path, nonempty_stderr):
+    media_file = tmp_path / "stderr_error.mp4"
+    media_file.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    payload = json.dumps({
+        "streams": [{"codec_type": "video", "nb_read_packets": "5", "duration": "1.0"}],
+        "format": {"format_name": "mov,mp4", "duration": "1.0"},
+    }).encode("utf-8")
+    completed = subprocess.CompletedProcess(
+        args=["ffprobe"], returncode=0, stdout=payload, stderr=nonempty_stderr
+    )
+
+    with patch("core.verifier.shutil.which", return_value="/usr/bin/ffprobe"), \
+         patch("core.verifier.subprocess.run", return_value=completed):
+        res = Verifier.verify(media_file)
+
+    assert not res.valid
+    assert res.detected_type == "corrupted_video"
+    assert res.error_message == "ffprobe reported invalid or truncated media"
+
+
+@pytest.mark.parametrize("bad_stdout", [
+    b"{truncated json",
+    b'{"streams": [], "title": "\xff\xfe"}',
+])
+def test_verify_media_invalid_json_or_bad_utf8_rejected(tmp_path, bad_stdout):
+    media_file = tmp_path / "bad_json.mp4"
+    media_file.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    completed = subprocess.CompletedProcess(
+        args=["ffprobe"], returncode=0, stdout=bad_stdout, stderr=b""
+    )
+
+    with patch("core.verifier.shutil.which", return_value="/usr/bin/ffprobe"), \
+         patch("core.verifier.subprocess.run", return_value=completed):
+        res = Verifier.verify(media_file)
+
+    assert not res.valid
+    assert res.detected_type == "corrupted_video"
+    assert res.error_message
+
+
+@pytest.mark.parametrize("filename", ["video.mp4", "audio.mp3"])
+def test_verify_media_missing_ffprobe_returns_unverified(tmp_path, filename):
+    media_file = tmp_path / filename
+    media_file.write_bytes(b"ID3\x04\x00\x00\x00\x00\x00\x00")
+
+    with patch("core.verifier.shutil.which", return_value=None), \
+         patch("core.verifier.subprocess.run") as run_mock:
+        res = Verifier.verify(media_file)
+
+    run_mock.assert_not_called()
+    assert not res.valid
+    assert res.detected_type == "unverified_media"
+    assert "ffprobe is required" in (res.error_message or "")
+
+
+@pytest.mark.parametrize("filename,expected_detected", [
+    ("slow.mp4", "corrupted_video"),
+    ("slow.mp3", "corrupted_audio"),
+])
+def test_verify_media_timeout_returns_corrupted(tmp_path, filename, expected_detected):
+    media_file = tmp_path / filename
+    media_file.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    timeout_exc = subprocess.TimeoutExpired(
+        cmd=["ffprobe", str(media_file)],
+        timeout=60,
+        output=b"\xff\xfe",
+        stderr=b"\x80\x81",
+    )
+
+    with patch("core.verifier.shutil.which", return_value="/usr/bin/ffprobe"), \
+         patch("core.verifier.subprocess.run", side_effect=timeout_exc):
+        res = Verifier.verify(media_file)
+
+    assert not res.valid
+    assert res.detected_type == expected_detected
+    assert "timed out" in (res.error_message or "")
+
 
