@@ -446,6 +446,9 @@ def test_default_router_keeps_specialized_drivers_first():
         "https://www.youtube.com/watch?v=dQw4w9WgXcQ": "YouTubeDriver",
         "https://www.bilibili.com/video/BV1xx411c7mD": "BilibiliDriver",
         "https://v.douyin.com/abcde/": "DouyinDriver",
+        "https://www.pinterest.com/pin/664281013778109217/": "PinterestDriver",
+        "https://www.pinterest.com/g1952849/test-/": "PinterestDriver",
+        "https://pin.it/abc123": "PinterestDriver",
         "https://pan.quark.cn/s/a9f0e1b2c3d4": "QuarkDriver",
         "https://zhuanlan.zhihu.com/p/123456": "WebArticleDriver",
     }
@@ -456,3 +459,22 @@ def test_default_router_keeps_specialized_drivers_first():
     # Non-URL inputs must still reach their own drivers.
     driver, _ = router.route("三体")
     assert driver.name == "shadow_library"
+
+
+def test_pinterest_boards_and_shortlinks_do_not_fall_back_to_ytdlp(monkeypatch):
+    called = []
+    monkeypatch.setattr("yt_dlp.YoutubeDL", lambda opts: called.append(opts))
+    router = Router(get_default_drivers())
+
+    for url in (
+        "https://www.pinterest.com/g1952849/test-/",
+        "https://www.pinterest.ca/mashal0407/cool-diys/",
+        "https://www.pinterest.com/g1952849/",
+        "https://www.pinterest.com/search/pins/?q=diy",
+        "https://pin.it/demo123",
+    ):
+        driver, cleaned = router.route(url)
+        assert driver.name == "pinterest", url
+        with pytest.raises(ExtractionError):
+            driver.extract(cleaned.url)
+    assert called == []

@@ -119,7 +119,7 @@ python3 skills/download-anything/scripts/install.py
 DA 将一次提取任务拆解为四个可验证阶段：
 
 1. **口令与脏链接净化（`core/router.py`）**：自动剔除分享文本中的推广词、数字口令与表情符号，提取标准 URL 与内嵌密码（`提取码` / `pwd`），并识别学术 DOI、ISBN 与 MD5。
-2. **多源按需分发（`drivers/*`）**：按目标类型匹配专属驱动；同一社交平台（如小红书、抖音、X、微博、Instagram）自动识别视频、多图或实况图，无需手动指定模式。
+2. **多源按需分发（`drivers/*`）**：按目标类型匹配专属驱动；同一社交平台（如小红书、抖音、X、微博、Instagram、Pinterest 公开单 Pin）自动识别视频、图片或实况图，无需手动指定模式。
 3. **安全边界与文件完整性校验（`core/verifier.py` & `core/unpacker.py`）**：
    - 默认单文件下载上限 `500 MB`（可通过 `--max-mb N` 调整）。
    - 针对 PDF（`pypdf`）、EPUB、图片（`Pillow`）、压缩包（`zipfile`）执行格式检查；借助 `ffprobe` 扫描音视频轨道与可读数据包（`media-structure` 级别，统计有效音视频流数量与 `has_audio` 状态）。
@@ -136,6 +136,7 @@ DA 将一次提取任务拆解为四个可验证阶段：
 - **抖音（Douyin）**：解析 App 整段分享口令、`v.douyin.com` 短链与网页链接；自动识别**视频**（提取免水印最高 4K `.mp4` + 原画封面 `cover.jpg`）或**图文笔记**（按序下载全部无水印高清大图），同步提取独立 BGM/原声音轨 `audio.mp3` 与作品文案。
 - **小红书（Xiaohongshu）**：解析网页链接与 App 分享口令（`xhslink.com` / `xhslink.cn`）；自动识别**视频笔记**（无水印 `.mp4`）、**多图笔记**（按原顺序下载全部高清 `.jpg`）或**实况图 LivePhoto**（同步提取每张图配套的 `.mov` 动态视频流），完整保留标题、正文与 `#话题标签`。
 - **X (Twitter) / 微博 / Instagram**：同一入口自动识别**视频**（选轨合并高画质 `.mp4`）或**多图帖**（X `:orig` 原图、微博免登录九宫格大图、Instagram Carousel 多图），同步归档正文与作者信息。
+- **Pinterest（公开单 Pin）**：解析规范公开单 Pin 数字链接（`pinterest.com/pin/<id>/` 及常见地区域名/子域，自动清理分享参数与 `#related`）；自动识别**公开单图 Pin**（`pinimg.com` 原图，经 `Pillow` 校验）或**单原生视频 Pin**（优先合法直链或原生 HLS 输出 `.mp4` 并经 `ffprobe` 校验），同步归档标题、作者与描述（仅支持公开单图/单原生视频 Pin，不含 Board 整板、私密图板、用户/搜索页、`pin.it` 短链、多页 Story/混合 Pin 或外部嵌入视频）。
 - **YouTube / TikTok / 通用 HLS (`.m3u8`)**：自动选轨或分片并发拉取合并为声画同步 `.mp4`，保存封面与简介并通过 `ffprobe` 双轨校验。
 
 ### 2. 播客、音乐与本地音频转换

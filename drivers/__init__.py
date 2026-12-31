@@ -17,6 +17,7 @@ from drivers.social.youtube import YouTubeDriver
 from drivers.social.twitter import TwitterDriver
 from drivers.social.instagram import InstagramDriver
 from drivers.social.weibo import WeiboDriver
+from drivers.social.pinterest import PinterestDriver
 from drivers.social.ytdlp_fallback import YtDlpFallbackDriver
 from drivers.dev.github_dir import GitHubDirDriver
 from drivers.audio.xiaoyuzhou import XiaoyuzhouDriver
@@ -52,6 +53,7 @@ def get_default_drivers() -> List[BaseDriver]:
         TwitterDriver(),
         InstagramDriver(),
         WeiboDriver(),
+        PinterestDriver(),
         GitHubDirDriver(),
         XiaoyuzhouDriver(),
         ApplePodcastsDriver(),
