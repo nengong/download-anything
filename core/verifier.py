@@ -4,6 +4,7 @@ Deep Content Integrity and Magic Byte Verifier
 import zipfile
 import json
 import math
+import re
 import shutil
 import subprocess
 import posixpath
@@ -387,6 +388,40 @@ class Verifier:
     def _verify_mp3(cls, path: Path, head: bytes, size: int) -> VerificationResult:
         return cls._verify_media(path, size, "audio")
 
+    _FFMPEG8_OPUS_EOF_STDERR_RE = re.compile(
+        rb"^(?:\[(?:opus|libopus|NULL) @ [^\]]+\]\s+)?Error parsing Opus packet header\.$"
+    )
+
+    @classmethod
+    def _is_benign_ffmpeg8_opus_eof_stderr(cls, stderr_bytes: bytes, info: Dict[str, Any]) -> bool:
+        """Detect FFmpeg 8.x (libavcodec 62) 0-byte EOF flush bug in opus_parse without masking real corruption.
+
+        In FFmpeg 8.0/8.0.1, libavcodec/opus/parser.c called set_frame_duration(buf=NULL, buf_size=0)
+        during demuxer EOF parser flush when PARSER_FLAG_COMPLETE_FRAMES is set (e.g. WebM/Matroska Opus),
+        emitting at most one 'Error parsing Opus packet header.' line per Opus stream at EOF (fixed in FFmpeg 9.0).
+        """
+        lines = [line.strip() for line in stderr_bytes.splitlines() if line.strip()]
+        if not lines or not all(cls._FFMPEG8_OPUS_EOF_STDERR_RE.match(line) for line in lines):
+            return False
+        lib_versions = info.get("library_versions") or []
+        if not any(
+            isinstance(lib, dict) and lib.get("name") == "libavcodec" and lib.get("major") == 62
+            for lib in lib_versions
+        ):
+            return False
+        opus_streams = [
+            s for s in info.get("streams", [])
+            if isinstance(s, dict) and s.get("codec_name") == "opus"
+        ]
+        if not opus_streams:
+            return False
+        try:
+            if not all(int(s.get("nb_read_packets", 0)) > 0 for s in opus_streams):
+                return False
+        except (TypeError, ValueError):
+            return False
+        return len(lines) <= len(opus_streams)
+
     @classmethod
     def _verify_media(cls, path: Path, size: int, media_type: str) -> VerificationResult:
         probe = shutil.which("ffprobe")
@@ -396,13 +431,23 @@ class Verifier:
         try:
             result = subprocess.run(
                 [probe, "-v", "error", "-count_packets", "-show_streams", "-show_format",
-                 "-of", "json", str(path)],
+                 "-show_versions", "-of", "json", str(path)],
                 # Keep ffprobe JSON as bytes so the locale cannot affect decoding.
                 capture_output=True, timeout=60,
             )
-            if result.returncode or result.stderr.strip():
+            if result.returncode:
                 raise ValueError("ffprobe reported invalid or truncated media")
-            info = json.loads(result.stdout)
+            stderr_stripped = result.stderr.strip()
+            try:
+                info = json.loads(result.stdout)
+            except Exception as exc:
+                if stderr_stripped:
+                    raise ValueError("ffprobe reported invalid or truncated media") from exc
+                raise
+            if not isinstance(info, dict):
+                raise ValueError("ffprobe reported invalid or truncated media")
+            if stderr_stripped and not cls._is_benign_ffmpeg8_opus_eof_stderr(stderr_stripped, info):
+                raise ValueError("ffprobe reported invalid or truncated media")
             if media_type == "video" and path.suffix.lower() in {".webm", ".mkv"} and not any(
                 s.get("codec_type") == "video" for s in info.get("streams", [])
             ):

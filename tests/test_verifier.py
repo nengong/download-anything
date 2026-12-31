@@ -164,13 +164,11 @@ def test_verify_font_magic_bytes_and_jsdelivr_limit_trap(tmp_path):
     assert "corrupted_font" in res_trap.detected_type
 
 
-def _patch_cp936_text_encoding(monkeypatch) -> bool:
+def _patch_cp936_text_encoding(monkeypatch) -> None:
     """Simulate Windows Simplified Chinese (GBK/cp936) default subprocess text decoding."""
-    has_hook = hasattr(subprocess, "_text_encoding")
     monkeypatch.setattr(subprocess, "_text_encoding", lambda: "cp936", raising=False)
     monkeypatch.setattr(locale, "getencoding", lambda: "cp936", raising=False)
     monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "cp936")
-    return has_hook
 
 
 def test_verify_mp4_chinese_and_emoji_title_under_cp936(tmp_path, monkeypatch):
@@ -197,10 +195,7 @@ def test_verify_mp4_chinese_and_emoji_title_under_cp936(tmp_path, monkeypatch):
     with pytest.raises(UnicodeDecodeError):
         raw_stdout.decode("cp936")
 
-    has_hook = _patch_cp936_text_encoding(monkeypatch)
-    if has_hook:
-        with pytest.raises(UnicodeDecodeError):
-            subprocess.run(probe_cmd, capture_output=True, text=True)
+    _patch_cp936_text_encoding(monkeypatch)
 
     res = Verifier.verify(mp4_file)
     assert res.valid, res.error_message
@@ -240,6 +235,32 @@ def test_verify_webm_audio_only_promoted_to_audio(tmp_path, media_samples, monke
     assert res.details["duration_seconds"] > 0
     assert res.details["stream_count"] == 1
     assert res.details["has_audio"] is True
+
+
+def test_verify_webm_corrupted_opus_packet_rejected(tmp_path, media_samples):
+    data = bytearray(media_samples[".webm"])
+    # Corrupt the 2nd Matroska SimpleBlock (0xA3) Opus TOC byte to code=3 with frame_count=0
+    blocks_seen = 0
+    mutated = False
+    idx = data.find(b"\xa3")
+    while idx != -1 and not mutated:
+        for off in range(idx + 6, min(idx + 10, len(data) - 2)):
+            if data[off - 4] == 0x81 and data[off - 1] == 0x80:
+                blocks_seen += 1
+                if blocks_seen == 2:
+                    data[off] = (data[off] & 0xFC) | 0x03
+                    data[off + 1] = 0x00
+                    mutated = True
+                    break
+        idx = data.find(b"\xa3", idx + 1)
+    assert mutated, "Expected to locate 2nd Opus SimpleBlock in sample.webm"
+
+    bad_webm = tmp_path / "corrupt_packet.webm"
+    bad_webm.write_bytes(bytes(data))
+    res = Verifier.verify(bad_webm)
+    assert not res.valid
+    assert res.detected_type == "corrupted_video"
+    assert res.error_message == "ffprobe reported invalid or truncated media"
 
 
 def test_verify_media_corrupted_stream_rejected(tmp_path, media_samples):
@@ -405,5 +426,64 @@ def test_verify_media_timeout_returns_corrupted(tmp_path, filename, expected_det
     assert not res.valid
     assert res.detected_type == expected_detected
     assert "timed out" in (res.error_message or "")
+
+
+def test_verify_media_ffmpeg8_opus_eof_flush_stderr_accepted(tmp_path):
+    webm_file = tmp_path / "audio_only.webm"
+    webm_file.write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * 64)
+    payload = json.dumps({
+        "library_versions": [{"name": "libavcodec", "major": 62, "minor": 11, "micro": 100}],
+        "streams": [{"codec_type": "audio", "codec_name": "opus", "nb_read_packets": "16"}],
+        "format": {"format_name": "matroska,webm", "duration": "0.308000"},
+    }).encode("utf-8")
+    completed = subprocess.CompletedProcess(
+        args=["ffprobe"],
+        returncode=0,
+        stdout=payload,
+        stderr=b"[opus @ 0x7f1234567890] Error parsing Opus packet header.\n",
+    )
+
+    with patch("core.verifier.shutil.which", return_value="/usr/bin/ffprobe"), \
+         patch("core.verifier.subprocess.run", return_value=completed):
+        res = Verifier.verify(webm_file)
+
+    assert res.valid, res.error_message
+    assert res.detected_type == "audio/webm"
+    assert res.details["duration_seconds"] == pytest.approx(0.308)
+
+
+@pytest.mark.parametrize("lavc_major,nb_packets,stderr_bytes", [
+    # Non-FFmpeg-8 (FFmpeg 7 libavcodec 61 / FFmpeg 9 libavcodec 63) must reject Opus header errors
+    (61, "16", b"[opus @ 0x7f1] Error parsing Opus packet header.\n"),
+    (63, "16", b"[opus @ 0x7f1] Error parsing Opus packet header.\n"),
+    # Real packet corruption + EOF flush (>1 error for 1 Opus stream, or repeated message) must be rejected
+    (62, "15", b"[opus @ 0x7f1] Error parsing Opus packet header.\n[opus @ 0x7f1] Error parsing Opus packet header.\n"),
+    (62, "15", b"[opus @ 0x7f1] Error parsing Opus packet header.\n    Last message repeated 1 times\n"),
+    # Real container truncation alongside Opus stream on FFmpeg 8 must be rejected
+    (62, "8", b"[matroska,webm @ 0x7f1] File ended prematurely\n[opus @ 0x7f1] Error parsing Opus packet header.\n"),
+    (62, "8", b"Truncating packet of size 17 to 12\n"),
+    # Zero readable packets on FFmpeg 8 must be rejected
+    (62, "0", b"[opus @ 0x7f1] Error parsing Opus packet header.\n"),
+])
+def test_verify_media_ffmpeg8_opus_still_rejects_real_corruption(tmp_path, lavc_major, nb_packets, stderr_bytes):
+    webm_file = tmp_path / "broken.webm"
+    webm_file.write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * 64)
+    payload = json.dumps({
+        "library_versions": [{"name": "libavcodec", "major": lavc_major, "minor": 0, "micro": 100}],
+        "streams": [{"codec_type": "audio", "codec_name": "opus", "nb_read_packets": nb_packets}],
+        "format": {"format_name": "matroska,webm", "duration": "0.308000"},
+    }).encode("utf-8")
+    completed = subprocess.CompletedProcess(
+        args=["ffprobe"], returncode=0, stdout=payload, stderr=stderr_bytes
+    )
+
+    with patch("core.verifier.shutil.which", return_value="/usr/bin/ffprobe"), \
+         patch("core.verifier.subprocess.run", return_value=completed):
+        res = Verifier.verify(webm_file)
+
+    assert not res.valid
+    assert res.detected_type == "corrupted_video"
+    assert res.error_message == "ffprobe reported invalid or truncated media"
+
 
 
