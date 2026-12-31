@@ -71,10 +71,11 @@ class Fetcher:
         return True
 
     _URL_IN_TEXT_REGEX = re.compile(r"https?://[^\s\"'<>]+")
+    _REL_PATH_QUERY_REGEX = re.compile(r"(^|[\s\"'(:])(/[A-Za-z0-9._~/%+-]*)\?[^\s\"'<>)]+")
 
     @classmethod
     def _redact_url_in_text(cls, text: str) -> str:
-        """Strip userinfo, query parameters, and fragments from URLs inside error messages."""
+        """Strip userinfo, query parameters, and fragments from full and relative URLs in errors."""
         def _clean_match(match: re.Match) -> str:
             raw = match.group(0)
             trailing = ""
@@ -94,7 +95,8 @@ class Fetcher:
             except ValueError:
                 return "[redacted-url]" + trailing
 
-        return cls._URL_IN_TEXT_REGEX.sub(_clean_match, text or "")
+        redacted = cls._URL_IN_TEXT_REGEX.sub(_clean_match, text or "")
+        return cls._REL_PATH_QUERY_REGEX.sub(r"\1\2", redacted)
 
     @staticmethod
     def _looks_like_html_bytes(chunk: bytes) -> bool:

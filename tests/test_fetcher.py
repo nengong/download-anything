@@ -129,3 +129,29 @@ def test_fetcher_http_error_redacts_signed_query_params(tmp_path, monkeypatch):
     assert secret_sig not in msg
     assert secret_tok not in msg
     assert "frag" not in msg
+
+
+def test_fetcher_connection_error_redacts_relative_path_query_params(tmp_path, monkeypatch):
+    rel_sig = "REL_PATH_SECRET_SIG_555"
+    rel_tok = "REL_PATH_TOKEN_666"
+    urllib3_style_err = requests.exceptions.ConnectionError(
+        "HTTPSConnectionPool(host='v1.pinimg.com', port=443): Max retries exceeded with url: "
+        f"/videos/mc/720p/clip.mp4?X-Amz-Signature={rel_sig}&token={rel_tok}#secret_frag "
+        "(Caused by NewConnectionError(': Failed to establish a new connection'))"
+    )
+
+    def raise_conn_err(*_a, **_kw):
+        raise urllib3_style_err
+
+    monkeypatch.setattr("core.fetcher.requests.get", raise_conn_err)
+    monkeypatch.setattr("core.fetcher.time.sleep", lambda *_a: None)
+
+    fetcher = Fetcher(FetcherOptions(max_retries=1))
+    with pytest.raises(DownloadError) as exc_info:
+        fetcher.download("https://v1.pinimg.com/videos/mc/720p/clip.mp4", tmp_path / "clip.mp4", allow_curl_fallback=False)
+
+    msg = str(exc_info.value)
+    assert "/videos/mc/720p/clip.mp4" in msg
+    assert rel_sig not in msg
+    assert rel_tok not in msg
+    assert "secret_frag" not in msg

@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urljoin, urlsplit
 import uuid
@@ -50,6 +51,10 @@ class PinterestDriver(YtDlpFallbackDriver):
     MAX_HLS_NESTING_DEPTH = 2
     GALLERY_TIMEOUT_SECONDS = 45
     MAX_REDIRECT_HOPS = 5
+
+    _EXTERNAL_FD_GUARD_LOCK = threading.Lock()
+    _EXTERNAL_FD_GUARD_REFCOUNT = 0
+    _ORIG_EXTERNAL_FD_INIT: Any = None
 
     PINIMG_DOMAINS = ("pinimg.com",)
     SHORTLINK_DOMAINS = ("pin.it",)
@@ -187,6 +192,14 @@ class PinterestDriver(YtDlpFallbackDriver):
             if self._matches_claimed_domain(parsed.hostname):
                 return True
         return False
+
+    def canonical_cache_url(self, raw_url: str) -> Optional[str]:
+        """Return canonical Pin URL only when raw_url passes full strict validation; else None."""
+        try:
+            canonical_url, _ = self._resolve_canonical_pin(raw_url)
+            return canonical_url
+        except Exception:
+            return None
 
     def redact_url(self, raw_url: str) -> str:
         """Return canonical single-Pin URL or query/credential/subdomain-stripped Pinterest URL."""
@@ -1140,18 +1153,29 @@ class PinterestDriver(YtDlpFallbackDriver):
     @contextmanager
     def _forbid_external_network_downloaders(self, ydl: Any):
         """Ensure controlled YoutubeDL never delegates network I/O to FFmpegFD or any ExternalFD."""
-        if not (hasattr(ydl, "_request_director") and callable(getattr(ydl, "dl", None))):
-            yield
-            return
+        orig_ydl_dl = getattr(ydl, "dl", None)
+        if not callable(orig_ydl_dl):
+            raise ExtractionError(
+                "Incompatible yt-dlp YoutubeDL instance: missing required downloader guard interface."
+            )
+        try:
+            from yt_dlp.downloader import get_suitable_downloader
+            from yt_dlp.downloader.external import ExternalFD
+        except Exception:
+            raise ExtractionError(
+                "Incompatible yt-dlp installation: missing ExternalFD downloader guard interface."
+            ) from None
 
-        from yt_dlp.downloader import get_suitable_downloader
-        from yt_dlp.downloader.external import ExternalFD
+        if not (isinstance(ExternalFD, type) and callable(getattr(ExternalFD, "__init__", None))):
+            raise ExtractionError(
+                "Incompatible yt-dlp ExternalFD class: missing required __init__ guard interface."
+            )
 
+        cls = type(self)
         setattr(ydl, "_pinterest_forbid_external_fd", True)
-        orig_ydl_dl = ydl.dl
 
         def guarded_dl(name, info, subtitle=False, test=False):
-            fd_cls = get_suitable_downloader(info, ydl.params, to_stdout=(name == "-"))
+            fd_cls = get_suitable_downloader(info, getattr(ydl, "params", {}) or {}, to_stdout=(name == "-"))
             if isinstance(fd_cls, type) and issubclass(fd_cls, ExternalFD):
                 raise DownloadError(
                     "External network downloader (FFmpegFD/ExternalFD) is forbidden for Pinterest media."
@@ -1160,23 +1184,34 @@ class PinterestDriver(YtDlpFallbackDriver):
 
         ydl.dl = guarded_dl
 
-        orig_ext_init = ExternalFD.__init__
-        already_wrapped = getattr(orig_ext_init, "_pinterest_guarded", False)
-        if not already_wrapped:
-            def guarded_ext_init(fd_self, fd_ydl, params):
-                if getattr(fd_ydl, "_pinterest_forbid_external_fd", False):
-                    raise DownloadError(
-                        "FFmpegFD and external network downloaders are forbidden for Pinterest media."
-                    )
-                return orig_ext_init(fd_self, fd_ydl, params)
+        with cls._EXTERNAL_FD_GUARD_LOCK:
+            if cls._EXTERNAL_FD_GUARD_REFCOUNT == 0:
+                orig_ext_init = ExternalFD.__init__
+                cls._ORIG_EXTERNAL_FD_INIT = orig_ext_init
 
-            setattr(guarded_ext_init, "_pinterest_guarded", True)
-            ExternalFD.__init__ = guarded_ext_init
+                def guarded_ext_init(fd_self, fd_ydl, params):
+                    if getattr(fd_ydl, "_pinterest_forbid_external_fd", False):
+                        raise DownloadError(
+                            "FFmpegFD and external network downloaders are forbidden for Pinterest media."
+                        )
+                    return orig_ext_init(fd_self, fd_ydl, params)
+
+                ExternalFD.__init__ = guarded_ext_init
+            cls._EXTERNAL_FD_GUARD_REFCOUNT += 1
+
         try:
             yield
         finally:
-            if not already_wrapped and ExternalFD.__init__ is guarded_ext_init:
-                ExternalFD.__init__ = orig_ext_init
+            try:
+                ydl.dl = orig_ydl_dl
+                setattr(ydl, "_pinterest_forbid_external_fd", False)
+            except Exception:
+                pass
+            with cls._EXTERNAL_FD_GUARD_LOCK:
+                cls._EXTERNAL_FD_GUARD_REFCOUNT = max(0, cls._EXTERNAL_FD_GUARD_REFCOUNT - 1)
+                if cls._EXTERNAL_FD_GUARD_REFCOUNT == 0 and cls._ORIG_EXTERNAL_FD_INIT is not None:
+                    ExternalFD.__init__ = cls._ORIG_EXTERNAL_FD_INIT
+                    cls._ORIG_EXTERNAL_FD_INIT = None
 
     def _install_ytdlp_urlopen_guard(
         self,
@@ -1186,9 +1221,11 @@ class PinterestDriver(YtDlpFallbackDriver):
         max_bytes: int,
         transfer_mode: bool,
     ) -> None:
-        """Install hop-by-hop HTTPS allowlist, zero-retry 401/403/429 abort, and m3u8 checks on real YoutubeDL."""
-        if not (hasattr(ydl, "_request_director") and callable(getattr(ydl, "urlopen", None))):
-            return
+        """Install hop-by-hop HTTPS allowlist, zero-retry 401/403/429 abort, and m3u8 checks on YoutubeDL."""
+        if not callable(getattr(ydl, "urlopen", None)):
+            raise ExtractionError(
+                "Incompatible yt-dlp YoutubeDL instance: missing required urlopen guard interface."
+            )
 
         from yt_dlp.networking.common import Request as YtdlpRequest, Response as YtdlpResponse
 
@@ -1793,7 +1830,7 @@ class PinterestDriver(YtDlpFallbackDriver):
             os.link(media, final_path)
             media.unlink()
             return final_path.stat().st_size, final_path
-        except (FileTooLargeError, DownloadError, AccessDeniedError):
+        except (FileTooLargeError, DownloadError, AccessDeniedError, ExtractionError):
             raise
         except Exception as exc:
             err_msg = str(exc)

@@ -172,6 +172,7 @@ def _mock_ytdlp(monkeypatch, info=None, *, error=None, cookie_jar=None, download
     class FakeYoutubeDL:
         def __init__(self, opts):
             self.opts = opts
+            self.params = opts
             self.cookiejar = cookie_jar if cookie_jar is not None else CookieJar()
             calls["opts"].append(opts)
 
@@ -180,6 +181,12 @@ def _mock_ytdlp(monkeypatch, info=None, *, error=None, cookie_jar=None, download
 
         def __exit__(self, *args):
             return False
+
+        def urlopen(self, req):
+            raise AssertionError("FakeYoutubeDL.urlopen should not be called in stubbed tests")
+
+        def dl(self, name, info_dict, subtitle=False, test=False):
+            return True
 
         def extract_info(self, url, download=False):
             calls["extract"].append((url, download))
@@ -1719,3 +1726,156 @@ def test_cli_verbose_batch_and_vault_outputs_never_leak_pinterest_query_or_passc
     assert verbose_res.exit_code == 0, verbose_res.output
     for secret in (secret_pwd, secret_q1, secret_frag):
         assert secret not in verbose_res.output
+
+
+def test_batch_check_json_survives_malformed_url_and_redacts_secrets(monkeypatch, jpeg_bytes):
+    """Malformed IPv6/port URL in batch --check --json must not crash batch JSON output."""
+    _mock_gallery_dl(monkeypatch, _image_gallery_messages())
+    _mock_http_routes(
+        monkeypatch,
+        {
+            SAMPLE_IMAGE_CDN: lambda url, kw: _make_response(url, jpeg_bytes, content_type="image/jpeg"),
+        },
+    )
+
+    secret_q = "BATCH_MALFORMED_SECRET_789"
+    malformed_ipv6 = f"https://[unclosed-ipv6/pin/858146903966145189/?invite_code={secret_q}#frag"
+    malformed_port = f"https://www.pinterest.com:999999/pin/858146903966145189/?invite_code={secret_q}#frag"
+
+    runner = CliRunner()
+    res = runner.invoke(main, [malformed_ipv6, malformed_port, PIN_IMAGE_URL, "--check", "--json"])
+    assert res.exit_code == 0, res.output
+    assert secret_q not in res.output
+
+    payload = json.loads(res.output)
+    assert payload["batch"] is True
+    assert payload["total"] == 3
+    assert payload["success_count"] == 1
+    assert payload["results"][0]["status"] == "error"
+    assert payload["results"][1]["status"] == "error"
+    assert payload["results"][2]["status"] == "dry_run"
+    assert payload["results"][2]["platform"] == "pinterest"
+
+
+def test_ytdlp_guards_fail_closed_when_interfaces_missing_and_keep_guard_across_overlapping_scopes(
+    monkeypatch,
+):
+    """Missing urlopen/dl/ExternalFD must raise ExtractionError; overlapping scopes must not drop ExternalFD guard."""
+    import yt_dlp
+    from yt_dlp.downloader.external import ExternalFD, FFmpegFD
+
+    driver = PinterestDriver()
+
+    # 1. Fail-closed when YoutubeDL lacks urlopen
+    class NoUrlopenYDL:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def dl(self, *a, **kw):
+            return True
+
+    with pytest.raises(ExtractionError, match="urlopen guard interface"):
+        driver._install_ytdlp_urlopen_guard(NoUrlopenYDL(), pin_id=PIN_VIDEO_ID, max_bytes=1024, transfer_mode=False)
+
+    # 2. Fail-closed when YoutubeDL lacks dl
+    class NoDlYDL:
+        def urlopen(self, req):
+            pass
+
+    with pytest.raises(ExtractionError, match="downloader guard interface"):
+        with driver._forbid_external_network_downloaders(NoDlYDL()):
+            pass
+
+    # 3. Fail-closed when ExternalFD interface is unavailable
+    monkeypatch.setattr("yt_dlp.downloader.external.ExternalFD", None)
+    with yt_dlp.YoutubeDL({"quiet": True}) as real_ydl:
+        with pytest.raises(ExtractionError, match="ExternalFD"):
+            with driver._forbid_external_network_downloaders(real_ydl):
+                pass
+    monkeypatch.undo()
+
+    # 4. Overlapping YoutubeDL scopes: exiting scope 1 must NOT disarm scope 2's ExternalFD/FFmpegFD guard
+    ffmpeg_real_dl = MagicMock(side_effect=AssertionError("FFmpegFD.real_download must never run"))
+    monkeypatch.setattr(FFmpegFD, "real_download", ffmpeg_real_dl)
+    orig_init_before = ExternalFD.__init__
+
+    with yt_dlp.YoutubeDL({"quiet": True}) as ydl1, yt_dlp.YoutubeDL({"quiet": True}) as ydl2:
+        cm1 = driver._forbid_external_network_downloaders(ydl1)
+        cm2 = driver._forbid_external_network_downloaders(ydl2)
+        cm1.__enter__()
+        try:
+            cm2.__enter__()
+            try:
+                # Exit cm1 FIRST while cm2 is still active!
+                cm1.__exit__(None, None, None)
+                cm1 = None
+
+                # ydl2 MUST still be protected against FFmpegFD instantiation and dl delegation!
+                with pytest.raises(DownloadError, match="forbidden"):
+                    FFmpegFD(ydl2, ydl2.params)
+                with pytest.raises(DownloadError, match="forbidden"):
+                    ydl2.dl("out.mp4", {"url": SAMPLE_HLS_CDN, "protocol": "m3u8"})
+            finally:
+                cm2.__exit__(None, None, None)
+        finally:
+            if cm1 is not None:
+                cm1.__exit__(None, None, None)
+
+    assert ffmpeg_real_dl.call_count == 0
+    assert ExternalFD.__init__ is orig_init_before
+
+
+def test_illegal_pinterest_urls_never_hit_cached_valid_pin(monkeypatch, tmp_path, jpeg_bytes):
+    """Non-standard port, trailing-dot, bad subdomain, and credential URLs must not hit a cached valid Pin."""
+    monkeypatch.setattr("cli.resolve_output_directory", lambda *_a, **_kw: tmp_path / "default_cache_dir")
+    _mock_gallery_dl(monkeypatch, _image_gallery_messages())
+    _mock_http_routes(
+        monkeypatch,
+        {
+            SAMPLE_IMAGE_CDN: lambda url, kw: _make_response(url, jpeg_bytes, content_type="image/jpeg"),
+        },
+    )
+
+    first = process_download(PIN_IMAGE_URL, agent_mode=True)
+    assert first["status"] == "success"
+
+    # Valid regional URL with share params SHOULD hit the canonical Pin cache
+    valid_cached = process_download(
+        f"https://jp.pinterest.com/pin/{PIN_IMAGE_ID}/?invite_code=ok123#related",
+        agent_mode=True,
+    )
+    assert valid_cached["status"] == "cached"
+
+    # Illegal variants pointing to the same numeric Pin ID MUST NOT hit cache and MUST be rejected
+    for illegal_url in (
+        f"https://www.pinterest.com:8443/pin/{PIN_IMAGE_ID}/",
+        f"http://www.pinterest.com:443/pin/{PIN_IMAGE_ID}/",
+        f"https://www.pinterest.com./pin/{PIN_IMAGE_ID}/",
+        f"https://unauthorized-sub.pinterest.com/pin/{PIN_IMAGE_ID}/",
+        f"https://user:pass@www.pinterest.com/pin/{PIN_IMAGE_ID}/",
+    ):
+        with pytest.raises(ExtractionError):
+            process_download(illegal_url, agent_mode=True)
+
+
+def test_pinterest_check_strips_signed_query_from_primary_media_url(monkeypatch, jpeg_bytes):
+    signed_cdn_url = f"{SAMPLE_IMAGE_CDN}?X-Pin-Signature=SIGNED_CDN_SECRET_444&expires=999999"
+    _mock_gallery_dl(monkeypatch, _image_gallery_messages(media_url=signed_cdn_url))
+    _mock_http_routes(
+        monkeypatch,
+        {
+            signed_cdn_url: lambda url, kw: _make_response(url, jpeg_bytes, content_type="image/jpeg"),
+        },
+    )
+
+    runner = CliRunner()
+    json_res = runner.invoke(main, [PIN_IMAGE_URL, "--check", "--json"])
+    assert json_res.exit_code == 0, json_res.output
+    assert "SIGNED_CDN_SECRET_444" not in json_res.output
+    parsed = json.loads(json_res.output)
+    assert parsed["primary_asset"]["url"] == SAMPLE_IMAGE_CDN
+
+    human_res = runner.invoke(main, [PIN_IMAGE_URL, "--check"])
+    assert human_res.exit_code == 0, human_res.output
+    assert "SIGNED_CDN_SECRET_444" not in human_res.output

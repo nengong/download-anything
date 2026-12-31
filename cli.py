@@ -12,6 +12,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Tuple
+from urllib.parse import urlsplit
 
 import click
 from rich.console import Console
@@ -61,17 +62,56 @@ def _extract_audio_from_video(video_path: Path, reserved_names=None) -> Optional
                 continue
     return None
 
+def _strip_url_query_and_credentials(raw_url: str) -> str:
+    """Strip userinfo, query parameters, and fragments without ever raising on malformed URLs."""
+    if not isinstance(raw_url, str) or not raw_url:
+        return ""
+    try:
+        p = urlsplit(raw_url)
+        if p.scheme and p.hostname:
+            try:
+                port_str = f":{p.port}" if p.port else ""
+            except ValueError:
+                port_str = ""
+            return f"{p.scheme}://{p.hostname}{port_str}{p.path}"
+    except ValueError:
+        pass
+    no_userinfo = re.sub(r"(https?://)[^/\s@]+@", r"\1", raw_url)
+    return no_userinfo.split("?", 1)[0].split("#", 1)[0]
+
+
+def _fallback_safe_target_display(raw_text: str) -> str:
+    """Fallback display sanitizer when URL parsing fails on malformed inputs."""
+    if not isinstance(raw_text, str):
+        return "[invalid-target]"
+    m = re.search(r"https?://\S+", raw_text.strip())
+    if m:
+        return _strip_url_query_and_credentials(m.group(0))
+    return "[invalid-target]"
+
+
 def _redact_cli_target_for_display(raw_text: str, router: Optional[Router] = None) -> str:
-    """Redact raw share text, passcodes, and query/fragment tokens for drivers that provide redact_url."""
-    active_router = router or Router(get_default_drivers())
-    cleaned = active_router.clean_input(raw_text)
-    for drv in active_router.drivers:
-        if drv.can_handle(cleaned.url):
-            redact_fn = getattr(drv, "redact_url", None)
-            if callable(redact_fn):
-                return redact_fn(cleaned.url)
-            break
-    return raw_text
+    """Redact raw share text, passcodes, and query/fragment tokens; never raises on malformed URLs."""
+    try:
+        active_router = router or Router(get_default_drivers())
+        cleaned = active_router.clean_input(raw_text)
+        if cleaned.url.startswith(("http://", "https://")):
+            urlsplit(cleaned.url).port  # trigger ValueError on malformed IPv6/port -> safe fallback
+        for drv in active_router.drivers:
+            try:
+                handled = drv.can_handle(cleaned.url)
+            except Exception:
+                continue
+            if handled:
+                redact_fn = getattr(drv, "redact_url", None)
+                if callable(redact_fn):
+                    return redact_fn(cleaned.url)
+                break
+        if isinstance(raw_text, str) and ("pinterest." in raw_text.lower() or "pin.it" in raw_text.lower()):
+            return _fallback_safe_target_display(raw_text)
+        return raw_text
+    except Exception:
+        return _fallback_safe_target_display(raw_text)
 
 
 def process_download(
@@ -107,14 +147,26 @@ def process_download(
         or os.getenv("DA_VAULT_PATH")
     )
     if not check and not force and not has_postprocessing:
-        lookup_url = prelim_clean.url
+        cached = None
+        has_strict_cache_policy = False
         for drv in router.drivers:
-            if drv.can_handle(prelim_clean.url) and callable(getattr(drv, "redact_url", None)):
-                lookup_url = drv.redact_url(prelim_clean.url)
+            try:
+                handled = drv.can_handle(prelim_clean.url)
+            except Exception:
+                continue
+            if handled:
+                cache_url_fn = getattr(drv, "canonical_cache_url", None)
+                if callable(cache_url_fn):
+                    has_strict_cache_policy = True
+                    strict_cache_url = cache_url_fn(prelim_clean.url)
+                    if strict_cache_url is not None:
+                        cached = AssetIndexDB.query(strict_cache_url, variant=cache_variant)
                 break
-        cached = AssetIndexDB.query(lookup_url, variant=cache_variant) or (
-            AssetIndexDB.query(target_text, variant=cache_variant) if lookup_url == prelim_clean.url else None
-        )
+        if not has_strict_cache_policy:
+            cached = (
+                AssetIndexDB.query(prelim_clean.url, variant=cache_variant)
+                or AssetIndexDB.query(target_text, variant=cache_variant)
+            )
         if cached:
             if not agent_mode:
                 console.print(Panel(
@@ -161,13 +213,18 @@ def process_download(
 
         # Dry-run inspection
         if check:
+            preview_url = (
+                _strip_url_query_and_credentials(primary_asset.url)
+                if package.platform == "pinterest"
+                else primary_asset.url
+            )
             return {
                 "status": "dry_run",
                 "platform": package.platform,
                 "title": package.title,
                 "primary_asset": {
                     "filename": primary_asset.filename,
-                    "url": primary_asset.url,
+                    "url": preview_url,
                     "expected_size": primary_asset.expected_size,
                     "file_type": primary_asset.file_type,
                     "download_strategy": primary_asset.download_strategy
@@ -693,7 +750,12 @@ def main(
             table.add_row("Title", res["title"])
             table.add_row("Primary File", res["primary_asset"]["filename"])
             table.add_row("Expected Size", f"{res['primary_asset']['expected_size'] or 'Unknown'} bytes")
-            table.add_row("Direct Download URL", res["primary_asset"]["url"][:80] + ("..." if len(res["primary_asset"]["url"]) > 80 else ""))
+            preview_direct_url = (
+                _strip_url_query_and_credentials(res["primary_asset"]["url"])
+                if res.get("platform") == "pinterest"
+                else res["primary_asset"]["url"]
+            )
+            table.add_row("Direct Download URL", preview_direct_url[:80] + ("..." if len(preview_direct_url) > 80 else ""))
             console.print(table)
         else:
             success_table = Table(show_header=False, box=None)
@@ -722,10 +784,11 @@ def main(
 
     batch_router = Router(get_default_drivers())
     for idx, target in enumerate(targets_list, 1):
-        display_target = _redact_cli_target_for_display(target, router=batch_router)
-        if not agent_mode:
-            console.print(f"\n[bold cyan]─── [{idx}/{total}] Processing: {display_target[:60]}... ───[/bold cyan]")
+        display_target = _fallback_safe_target_display(target)
         try:
+            display_target = _redact_cli_target_for_display(target, router=batch_router)
+            if not agent_mode:
+                console.print(f"\n[bold cyan]─── [{idx}/{total}] Processing: {display_target[:60]}... ───[/bold cyan]")
             item_res = process_download(
                 target_text=target,
                 output_dir=output_dir,
@@ -751,17 +814,18 @@ def main(
             if not agent_mode:
                 console.print(f"[{idx}/{total}] {item_res['status']}: {item_res.get('title', 'Done')}")
         except Exception as e:
+            err_msg = Fetcher._redact_url_in_text(str(e))
             err_dict = {
                 "status": "error",
                 "target": display_target,
                 "error_type": type(e).__name__,
-                "message": str(e)
+                "message": err_msg
             }
             if getattr(e, "details", None):
                 err_dict["details"] = e.details
             results.append(err_dict)
             if not agent_mode:
-                console.print(f"[bold red]✘ [{idx}/{total}] Failed:[/bold red] {e}")
+                console.print(f"[bold red]✘ [{idx}/{total}] Failed:[/bold red] {err_msg}")
 
     if agent_mode:
         batch_output = {
