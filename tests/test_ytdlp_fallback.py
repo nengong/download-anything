@@ -469,9 +469,14 @@ def test_pinterest_boards_and_shortlinks_do_not_fall_back_to_ytdlp(monkeypatch):
     for url in (
         "https://www.pinterest.com/g1952849/test-/",
         "https://www.pinterest.ca/mashal0407/cool-diys/",
+        "https://www.pinterest.com./g1952849/test-/",
+        "http://www.pinterest.com:443/g1952849/test-/",
+        "https://www.pinterest.com:8443/g1952849/test-/",
         "https://www.pinterest.com/g1952849/",
         "https://www.pinterest.com/search/pins/?q=diy",
         "https://pin.it/demo123",
+        "https://pin.it./demo123",
+        "https://pin.it:8443/demo123",
     ):
         driver, cleaned = router.route(url)
         assert driver.name == "pinterest", url

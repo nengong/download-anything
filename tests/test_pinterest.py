@@ -33,6 +33,15 @@ SAMPLE_IMAGE_CDN = "https://i.pinimg.com/originals/aa/bb/cc/aabbcc112233.jpg"
 PIN_VIDEO_ID = "664281013778109217"
 PIN_VIDEO_URL = f"https://www.pinterest.com/pin/{PIN_VIDEO_ID}/"
 SAMPLE_HLS_CDN = "https://v1.pinimg.com/videos/iht/hls/11/22/33/112233abcdef.m3u8"
+SAMPLE_HLS_SEG_CDN = "https://v1.pinimg.com/videos/iht/hls/11/22/33/112233abcdef_000.ts"
+SAMPLE_VALID_M3U8 = (
+    b"#EXTM3U\n"
+    b"#EXT-X-VERSION:3\n"
+    b"#EXT-X-TARGETDURATION:4\n"
+    b"#EXTINF:4.0,\n"
+    b"112233abcdef_000.ts\n"
+    b"#EXT-X-ENDLIST\n"
+)
 SAMPLE_MP4_CDN = "https://v1.pinimg.com/videos/mc/720p/11/22/33/112233abcdef.mp4"
 SAMPLE_COVER_CDN = "https://i.pinimg.com/originals/11/22/33/112233cover.jpg"
 
@@ -234,28 +243,67 @@ def test_canonical_pin_normalization_strips_share_params_and_related(raw_url, ex
 
 
 @pytest.mark.parametrize(
-    "bad_url",
+    "spoofed_url",
     [
         "https://evilpinterest.com/pin/858146903966145189/",
         "https://pinterest.com.evil.invalid/pin/858146903966145189/",
         "https://www.pinterest.com@evil.invalid/pin/858146903966145189/",
         "https://evil.invalid/?next=https://www.pinterest.com/pin/858146903966145189/",
-        "https://user:pass@www.pinterest.com/pin/858146903966145189/",
-        "https://user@www.pinterest.com/pin/858146903966145189/",
-        "https://www.pinterest.com:8443/pin/858146903966145189/",
-        "http://www.pinterest.com:8080/pin/858146903966145189/",
-        "https://www.pinterest.com:bad/pin/858146903966145189/",
         "ftp://www.pinterest.com/pin/858146903966145189/",
+    ],
+)
+def test_spoofed_non_pinterest_domains_are_not_claimed_and_fail_extract(monkeypatch, spoofed_url):
+    run = _mock_gallery_dl(monkeypatch)
+    driver = PinterestDriver()
+    assert not driver.can_handle(spoofed_url)
+    with pytest.raises(ExtractionError):
+        driver.extract(spoofed_url)
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "tricky_pinterest_url",
+    [
+        "http://www.pinterest.com:443/g1952849/test-/",
+        "https://www.pinterest.com:8443/g1952849/test-/",
+        "https://www.pinterest.com:80/pin/858146903966145189/",
+        "http://www.pinterest.com:8080/pin/858146903966145189/",
+        "https://www.pinterest.com:bad/g1952849/test-/",
+        "https://www.pinterest.com./g1952849/test-/",
+        "https://www.pinterest.com./pin/858146903966145189/",
+        "https://pin.it./abc123",
+        "https://pin.it:8443/abc123",
+        "http://pin.it:443/abc123",
+        "https://user:pass@www.pinterest.com/g1952849/test-/",
+        "https://user@www.pinterest.com/pin/858146903966145189/",
+        r"https://www.pinterest.com\@evil.invalid/pin/858146903966145189/",
+        r"https://evil.invalid\.www.pinterest.com/pin/858146903966145189/",
+        r"https://www.pinterest.com\g1952849\test-",
         "https://www.pinterest.com/pin/858146903966145189/\ninjected",
     ],
 )
-def test_spoofed_domains_credentials_and_abnormal_ports_are_rejected(monkeypatch, bad_url):
+def test_nonstandard_ports_trailing_dots_credentials_and_backslashes_never_leak_to_ytdlp(
+    monkeypatch, tricky_pinterest_url
+):
     run = _mock_gallery_dl(monkeypatch)
+    ytdlp_calls = _mock_ytdlp(monkeypatch)
+    router = Router(get_default_drivers())
+
     driver = PinterestDriver()
-    assert not driver.can_handle(bad_url)
+    if "\n" not in tricky_pinterest_url:
+        assert driver.can_handle(tricky_pinterest_url), tricky_pinterest_url
+        routed_driver, cleaned = router.route(tricky_pinterest_url)
+        # Note: Router.clean_input truncates at raw backslashes; if the truncated prefix still
+        # references pinterest/pin.it, Router must dispatch to PinterestDriver (never YtDlpFallback).
+        if "pinterest" in cleaned.url.lower() or "pin.it" in cleaned.url.lower():
+            assert isinstance(routed_driver, PinterestDriver), tricky_pinterest_url
+            with pytest.raises(ExtractionError):
+                routed_driver.extract(cleaned.url)
     with pytest.raises(ExtractionError):
-        driver.extract(bad_url)
+        driver.extract(tricky_pinterest_url)
+
     run.assert_not_called()
+    assert ytdlp_calls["extract"] == []
 
 
 @pytest.mark.parametrize(
@@ -448,7 +496,7 @@ def test_native_video_pin_hls_only_uses_dedicated_ytdlp_download(monkeypatch, tm
         monkeypatch,
         {
             SAMPLE_HLS_CDN: lambda url, kw: _make_response(
-                url, b"#EXTM3U\n", content_type="application/vnd.apple.mpegurl"
+                url, SAMPLE_VALID_M3U8, content_type="application/vnd.apple.mpegurl"
             ),
         },
     )
@@ -462,6 +510,7 @@ def test_native_video_pin_hls_only_uses_dedicated_ytdlp_download(monkeypatch, tm
         "source_url": PIN_VIDEO_URL,
         "pin_id": PIN_VIDEO_ID,
         "format": "bv*+ba/b",
+        "manifest_urls": [SAMPLE_HLS_CDN],
         "merge_output_format": "mp4",
     }
 
@@ -473,10 +522,15 @@ def test_native_video_pin_hls_only_uses_dedicated_ytdlp_download(monkeypatch, tm
 
     assert result["status"] == "success"
     assert ytdlp_calls["download"] == [[PIN_VIDEO_URL]]
-    # Verify zero retries are configured on yt-dlp native download as well.
+    # Verify allowed_extractors, zero retries, and skip_unavailable_fragments=False on yt-dlp download.
+    extract_opts = ytdlp_calls["opts"][0]
+    assert extract_opts["allowed_extractors"] == [r"^pinterest$"]
+    assert extract_opts["retries"] == 0
     download_opts = ytdlp_calls["opts"][-1]
+    assert download_opts["allowed_extractors"] == [r"^pinterest$"]
     assert download_opts["retries"] == 0
     assert download_opts["fragment_retries"] == 0
+    assert download_opts["skip_unavailable_fragments"] is False
     assert Verifier.verify(Path(result["primary_asset"])).valid
 
 
@@ -921,3 +975,507 @@ def test_sidecars_and_json_output_never_contain_cookies_or_auth_secrets(
         assert secret_cookie_val not in text
         assert secret_csrf_val not in text
         assert secret_bearer_val not in text
+
+
+# ---------------------------------------------------------------------------
+# 7. Astra Review Regressions: Backslash Authority, Actual Transfer Layer,
+#    HLS Segment/EXT-X-KEY Validation, Real YoutubeDL Guard, Raw Story Pages & Redaction
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "backslash_media_url",
+    [
+        r"https://evil.invalid\.i.pinimg.com/originals/aa/bb/cc/a.jpg",
+        r"https://evil.invalid\@i.pinimg.com/originals/aa/bb/cc/a.jpg",
+        r"https://i.pinimg.com\@evil.invalid/originals/aa/bb/cc/a.jpg",
+        r"https://i.pinimg.com\originals\a.jpg",
+        "https://i.pinimg.com./originals/aa/bb/cc/a.jpg",
+    ],
+)
+def test_backslash_authority_and_trailing_dot_media_urls_rejected_by_policy_and_driver(
+    monkeypatch, backslash_media_url
+):
+    from core.url_policy import is_http_url
+
+    assert not is_http_url(backslash_media_url, ("pinimg.com",), https_only=True)
+    assert not is_http_url(backslash_media_url) if "\\" in backslash_media_url else True
+    assert not PinterestDriver._is_pinimg_https_url(backslash_media_url)
+
+    _mock_gallery_dl(monkeypatch, _image_gallery_messages(media_url=backslash_media_url))
+    with pytest.raises(ExtractionError, match="Unsafe Pinterest media URL"):
+        PinterestDriver().extract(PIN_IMAGE_URL)
+
+
+@pytest.mark.parametrize(
+    "transfer_redirect_location",
+    [
+        "https://evil.invalid/exfil.jpg",
+        "http://i.pinimg.com/originals/aa/bb/cc/downgrade.jpg",
+        r"https://evil.invalid\.i.pinimg.com/originals/a.jpg",
+        "https://i.pinimg.com./originals/a.jpg",
+    ],
+)
+def test_actual_transfer_layer_blocks_cross_domain_and_http_downgrade_redirects(
+    monkeypatch, tmp_path, jpeg_bytes, transfer_redirect_location
+):
+    """Preflight returns 200 OK, then actual Fetcher transfer attempts a hostile redirect."""
+    _mock_gallery_dl(monkeypatch, _image_gallery_messages())
+    curl_mock = MagicMock(side_effect=AssertionError("curl fallback must never run for Pinterest"))
+    monkeypatch.setattr("core.fetcher.Fetcher._download_via_curl", curl_mock)
+    sleep_mock = MagicMock(side_effect=AssertionError("retry sleep must never run for Pinterest"))
+    monkeypatch.setattr("core.fetcher.time.sleep", sleep_mock)
+
+    call_log = []
+
+    def staged_get(url, **kwargs):
+        call_log.append((url, kwargs))
+        assert kwargs.get("allow_redirects") is False, "Pinterest transfer must validate hops manually"
+        if len(call_log) == 1:
+            # Preflight probe succeeds cleanly
+            return _make_response(url, jpeg_bytes, content_type="image/jpeg")
+        if len(call_log) == 2:
+            # Actual transfer phase attempts cross-domain or HTTP downgrade redirect
+            return _make_response(url, b"", status=302, headers={"Location": transfer_redirect_location})
+        raise AssertionError(f"Hostile redirect target or retry should never be fetched: {url}")
+
+    monkeypatch.setattr(requests.Session, "get", lambda self, url, **kw: staged_get(url, **kw))
+    monkeypatch.setattr(requests, "get", staged_get)
+
+    out_dir = tmp_path / "transfer_redirect_block"
+    with pytest.raises(DownloadError, match="Blocked cross-domain or non-HTTPS redirect"):
+        process_download(PIN_IMAGE_URL, output_dir=str(out_dir), agent_mode=True)
+
+    # Exactly 1 preflight request + 1 transfer request; zero follow-up, zero retry, zero curl.
+    assert len(call_log) == 2
+    curl_mock.assert_not_called()
+    sleep_mock.assert_not_called()
+    assert not list(tmp_path.rglob("*.jpg"))
+    assert not list(tmp_path.rglob("*.part"))
+
+
+def test_actual_transfer_layer_allows_hop_validated_https_pinimg_redirect(
+    monkeypatch, tmp_path, jpeg_bytes
+):
+    cdn_hop = "https://s-media-cache-ak0.pinimg.com/originals/aa/bb/cc/aabbcc112233.jpg"
+    _mock_gallery_dl(monkeypatch, _image_gallery_messages())
+    call_log = []
+
+    def staged_get(url, **kwargs):
+        call_log.append((url, kwargs))
+        assert kwargs.get("allow_redirects") is False
+        if len(call_log) == 1:
+            return _make_response(url, jpeg_bytes, content_type="image/jpeg")
+        if len(call_log) == 2:
+            return _make_response(url, b"", status=302, headers={"Location": cdn_hop})
+        if len(call_log) == 3 and url == cdn_hop:
+            return _make_response(url, jpeg_bytes, content_type="image/jpeg")
+        raise AssertionError(f"Unexpected call #{len(call_log)} to {url}")
+
+    monkeypatch.setattr(requests.Session, "get", lambda self, url, **kw: staged_get(url, **kw))
+    monkeypatch.setattr(requests, "get", staged_get)
+
+    res = process_download(PIN_IMAGE_URL, output_dir=str(tmp_path / "ok_hop"), agent_mode=True)
+    assert res["status"] == "success"
+    assert Path(res["primary_asset"]).read_bytes() == jpeg_bytes
+    assert len(call_log) == 3
+
+
+@pytest.mark.parametrize("status_code", [401, 403, 429])
+def test_actual_transfer_layer_401_403_429_stops_on_first_request_with_zero_curl(
+    monkeypatch, tmp_path, media_samples, status_code
+):
+    """Preflight passes 200 OK; actual MP4 transfer gets 401/403/429 -> strictly 1 transfer GET, 0 curl."""
+    mp4_bytes = media_samples[".mp4"]
+    _mock_gallery_dl(monkeypatch, _video_gallery_messages())
+    _mock_ytdlp(
+        monkeypatch,
+        info={
+            "id": PIN_VIDEO_ID,
+            "extractor_key": "Pinterest",
+            "title": "Direct MP4 Rate Limit Test",
+            "formats": [{"url": SAMPLE_MP4_CDN, "format_id": "V_720P", "ext": "mp4", "protocol": "https"}],
+        },
+    )
+    curl_mock = MagicMock(side_effect=AssertionError("curl must never be invoked on 401/403/429"))
+    monkeypatch.setattr("core.fetcher.Fetcher._download_via_curl", curl_mock)
+    sleep_mock = MagicMock(side_effect=AssertionError("retry sleep must never run on 401/403/429"))
+    monkeypatch.setattr("core.fetcher.time.sleep", sleep_mock)
+
+    call_log = []
+
+    def staged_get(url, **kwargs):
+        call_log.append((url, kwargs))
+        assert kwargs.get("allow_redirects") is False
+        if len(call_log) == 1:
+            # Preflight probe succeeds
+            return _make_response(url, mp4_bytes, content_type="video/mp4")
+        if len(call_log) == 2:
+            # Actual transfer receives 401/403/429
+            return _make_response(url, b"rate limited", status=status_code, content_type="text/plain")
+        raise AssertionError("Transfer retried after 401/403/429")
+
+    monkeypatch.setattr(requests.Session, "get", lambda self, url, **kw: staged_get(url, **kw))
+    monkeypatch.setattr(requests, "get", staged_get)
+
+    with pytest.raises(AccessDeniedError, match=str(status_code)):
+        process_download(PIN_VIDEO_URL, output_dir=str(tmp_path / "mp4_ratelimit"), agent_mode=True)
+
+    # 1 preflight + strictly 1 transfer request; 0 retries, 0 curl fallback.
+    assert len(call_log) == 2
+    curl_mock.assert_not_called()
+    sleep_mock.assert_not_called()
+    assert not list(tmp_path.rglob("*.mp4"))
+    assert not list(tmp_path.rglob("*.part"))
+
+
+def test_cover_companion_transfer_enforces_hop_allowlist_and_zero_curl(
+    monkeypatch, tmp_path, media_samples, jpeg_bytes
+):
+    """Cover companion download must also block cross-domain redirect with 1 request and 0 curl."""
+    mp4_bytes = media_samples[".mp4"]
+    _mock_gallery_dl(monkeypatch, _video_gallery_messages())
+    _mock_ytdlp(
+        monkeypatch,
+        info={
+            "id": PIN_VIDEO_ID,
+            "extractor_key": "Pinterest",
+            "title": "Cover Policy Video",
+            "thumbnail": SAMPLE_COVER_CDN,
+            "formats": [{"url": SAMPLE_MP4_CDN, "format_id": "V_720P", "ext": "mp4", "protocol": "https"}],
+        },
+    )
+    curl_mock = MagicMock(side_effect=AssertionError("curl must never run for Pinterest cover companion"))
+    monkeypatch.setattr("core.fetcher.Fetcher._download_via_curl", curl_mock)
+
+    cover_calls = []
+
+    def staged_get(url, **kwargs):
+        assert kwargs.get("allow_redirects") is False
+        if url == SAMPLE_MP4_CDN:
+            return _make_response(url, mp4_bytes, content_type="video/mp4")
+        if url == SAMPLE_COVER_CDN:
+            cover_calls.append(url)
+            if len(cover_calls) == 1:
+                return _make_response(url, jpeg_bytes, content_type="image/jpeg")
+            return _make_response(url, b"", status=302, headers={"Location": "https://evil.invalid/cover.jpg"})
+        raise AssertionError(f"Unexpected request to {url}")
+
+    monkeypatch.setattr(requests.Session, "get", lambda self, url, **kw: staged_get(url, **kw))
+    monkeypatch.setattr(requests, "get", staged_get)
+
+    res = process_download(PIN_VIDEO_URL, output_dir=str(tmp_path / "cover_guard"), agent_mode=True)
+    # Primary MP4 succeeded, cover companion failed closed in 1 transfer call (status=partial, 0 curl)
+    assert res["status"] == "partial"
+    assert len(cover_calls) == 2
+    assert "cover" not in res["sidecars"]
+    curl_mock.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "bad_m3u8_body",
+    [
+        b"#EXTM3U\n#EXTINF:4.0,\nhttps://cdn.evil.invalid/seg_0.ts\n#EXT-X-ENDLIST\n",
+        b"#EXTM3U\n#EXTINF:4.0,\nhttp://v1.pinimg.com/videos/iht/hls/seg_0.ts\n#EXT-X-ENDLIST\n",
+        b"#EXTM3U\n#EXTINF:4.0,\nhttps://evil.invalid\\.v1.pinimg.com/seg_0.ts\n#EXT-X-ENDLIST\n",
+        b'#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="https://keys.evil.invalid/aes.key"\n#EXTINF:4.0,\nseg_0.ts\n',
+        b'#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="http://v1.pinimg.com/aes.key"\n#EXTINF:4.0,\nseg_0.ts\n',
+        b'#EXTM3U\n#EXT-X-MAP:URI="https://evil.invalid/init.mp4"\n#EXTINF:4.0,\nseg_0.ts\n',
+        b'#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="en",URI="https://evil.invalid/a.m3u8"\n#EXTINF:4.0,\nseg_0.ts\n',
+        b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nhttps://evil.invalid/variant.m3u8\n",
+    ],
+)
+def test_hls_manifest_rejects_non_pinimg_or_non_https_segments_variants_and_keys(
+    monkeypatch, tmp_path, bad_m3u8_body
+):
+    _mock_gallery_dl(monkeypatch, _video_gallery_messages(media_url="ytdl:" + SAMPLE_HLS_CDN))
+    ytdlp_calls = _mock_ytdlp(
+        monkeypatch,
+        info={
+            "id": PIN_VIDEO_ID,
+            "extractor_key": "Pinterest",
+            "title": "HLS Manifest Validation",
+            "formats": [
+                {
+                    "url": SAMPLE_HLS_CDN,
+                    "format_id": "V_HLSV4",
+                    "ext": "mp4",
+                    "protocol": "m3u8_native",
+                    "vcodec": "avc1",
+                    "acodec": "mp4a",
+                }
+            ],
+        },
+    )
+    _mock_http_routes(
+        monkeypatch,
+        {
+            SAMPLE_HLS_CDN: _make_response(
+                SAMPLE_HLS_CDN, bad_m3u8_body, content_type="application/vnd.apple.mpegurl"
+            ),
+        },
+    )
+
+    with pytest.raises(ExtractionError, match="Pinterest HLS manifest"):
+        PinterestDriver().extract(PIN_VIDEO_URL)
+    assert ytdlp_calls["download"] == []
+
+    # Also blocked inside download_primary() before yt-dlp transfer starts!
+    asset = TargetAsset(
+        filename="content.mp4",
+        url=PIN_VIDEO_URL,
+        download_strategy="ytdlp",
+        download_options={
+            "source_url": PIN_VIDEO_URL,
+            "pin_id": PIN_VIDEO_ID,
+            "manifest_urls": [SAMPLE_HLS_CDN],
+        },
+    )
+    with pytest.raises(DownloadError, match="Pinterest HLS manifest"):
+        PinterestDriver().download_primary(asset, tmp_path / "out.mp4", max_bytes=1024 * 1024)
+    assert ytdlp_calls["download"] == []
+
+
+def test_hls_master_manifest_recursively_rejects_rogue_child_variant_segment(monkeypatch):
+    child_variant_url = "https://v1.pinimg.com/videos/iht/hls/11/22/33/variant_720.m3u8"
+    master_m3u8 = (
+        b"#EXTM3U\n"
+        b"#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=720x1280\n"
+        b"variant_720.m3u8\n"
+    )
+    rogue_child_m3u8 = (
+        b"#EXTM3U\n"
+        b"#EXTINF:4.0,\n"
+        b"https://attacker.invalid/hijacked_seg.ts\n"
+        b"#EXT-X-ENDLIST\n"
+    )
+    _mock_gallery_dl(monkeypatch, _video_gallery_messages(media_url="ytdl:" + SAMPLE_HLS_CDN))
+    ytdlp_calls = _mock_ytdlp(
+        monkeypatch,
+        info={
+            "id": PIN_VIDEO_ID,
+            "extractor_key": "Pinterest",
+            "title": "HLS Child Variant Validation",
+            "formats": [
+                {
+                    "url": SAMPLE_HLS_CDN,
+                    "format_id": "V_HLSV4",
+                    "ext": "mp4",
+                    "protocol": "m3u8_native",
+                }
+            ],
+        },
+    )
+    _mock_http_routes(
+        monkeypatch,
+        {
+            SAMPLE_HLS_CDN: _make_response(SAMPLE_HLS_CDN, master_m3u8, content_type="application/vnd.apple.mpegurl"),
+            child_variant_url: _make_response(child_variant_url, rogue_child_m3u8, content_type="application/vnd.apple.mpegurl"),
+        },
+    )
+
+    with pytest.raises(ExtractionError, match="Pinterest HLS manifest"):
+        PinterestDriver().extract(PIN_VIDEO_URL)
+    assert ytdlp_calls["download"] == []
+
+
+def test_real_ytdlp_blocks_external_embed_and_aborts_immediately_on_hls_fragment_403(
+    monkeypatch, tmp_path
+):
+    """Exercise real yt_dlp.YoutubeDL (no FakeYoutubeDL) for embed blocking and HLS fragment 403 abort."""
+    api_calls = []
+
+    def handle_session_request(self, method, url, **kwargs):
+        api_calls.append((method, url, kwargs))
+        assert kwargs.get("allow_redirects") is False
+        if url.startswith("https://www.pinterest.com/resource/PinResource/get/"):
+            payload = json.dumps(
+                {
+                    "resource_response": {
+                        "data": {
+                            "id": PIN_VIDEO_ID,
+                            "title": "Embedded Vimeo",
+                            "domain": "vimeo.com",
+                            "embed": {"src": "https://player.vimeo.com/video/111691128"},
+                        }
+                    }
+                }
+            ).encode("utf-8")
+            return _make_response(url, payload, content_type="application/json")
+        raise AssertionError(f"External embed target must never be requested: {url}")
+
+    monkeypatch.setattr(requests.Session, "request", handle_session_request)
+
+    # Even if _extract_native_video were reached directly, real YoutubeDL + allowed_extractors blocks VimeoIE.
+    pin_dir = {"id": PIN_VIDEO_ID, "count": 1, "title": "Embedded"}
+    item = PinterestDriver()._inspect_with_gallery_dl if False else None
+    from drivers.social.pinterest import _GalleryMediaItem
+
+    synthetic_item = _GalleryMediaItem(num=1, kind="video", url=SAMPLE_MP4_CDN, ext="mp4", is_ytdl_manifest=False)
+    with pytest.raises(ExtractionError, match="External embedded"):
+        PinterestDriver()._extract_native_video(PIN_VIDEO_URL, PIN_VIDEO_ID, pin_dir, synthetic_item)
+    assert all("vimeo.com" not in u for _, u, _ in api_calls)
+
+    # Now test real YoutubeDL HLS transfer where fragment 0 returns HTTP 403 -> immediate AccessDeniedError (1 call).
+    frag_calls = []
+
+    def handle_hls_transfer_request(self, method, url, **kwargs):
+        assert kwargs.get("allow_redirects") is False
+        if url.startswith("https://www.pinterest.com/resource/PinResource/get/"):
+            payload = json.dumps(
+                {
+                    "resource_response": {
+                        "data": {
+                            "id": PIN_VIDEO_ID,
+                            "title": "HLS Native",
+                            "domain": "Uploaded by user",
+                            "videos": {
+                                "video_list": {
+                                    "V_HLSV4": {"url": SAMPLE_HLS_CDN, "duration": 4000}
+                                }
+                            },
+                        }
+                    }
+                }
+            ).encode("utf-8")
+            return _make_response(url, payload, content_type="application/json")
+        if url == SAMPLE_HLS_CDN:
+            return _make_response(url, SAMPLE_VALID_M3U8, content_type="application/vnd.apple.mpegurl")
+        if url == SAMPLE_HLS_SEG_CDN:
+            frag_calls.append(url)
+            return _make_response(url, b"forbidden", status=403, content_type="text/plain")
+        raise AssertionError(f"Unexpected URL during real yt-dlp HLS transfer: {url}")
+
+    monkeypatch.setattr(requests.Session, "request", handle_hls_transfer_request)
+    monkeypatch.setattr(
+        requests.Session,
+        "get",
+        lambda self, url, **kw: handle_hls_transfer_request(self, "GET", url, **kw),
+    )
+
+    hls_asset = TargetAsset(
+        filename="content.mp4",
+        url=PIN_VIDEO_URL,
+        download_strategy="ytdlp",
+        download_options={
+            "source_url": PIN_VIDEO_URL,
+            "pin_id": PIN_VIDEO_ID,
+            "format": "bv*+ba/b",
+            "manifest_urls": [SAMPLE_HLS_CDN],
+        },
+    )
+    with pytest.raises(AccessDeniedError, match="403"):
+        PinterestDriver().download_primary(hls_asset, tmp_path / "hls_out.mp4", max_bytes=10 * 1024 * 1024)
+
+    assert frag_calls == [SAMPLE_HLS_SEG_CDN]
+    assert not (tmp_path / "hls_out.mp4").exists()
+
+
+@pytest.mark.parametrize(
+    "raw_story_or_carousel_fields",
+    [
+        {
+            "story_pin_data": {
+                "pages": [
+                    {"blocks": [{"type": "story_pin_image_block"}]},
+                    {"blocks": [{"type": "story_pin_product_sticker_block"}]},
+                ]
+            }
+        },
+        {
+            "story_pin_data": {
+                "page_count": 2,
+                "pages": [{"blocks": [{"type": "story_pin_image_block"}]}],
+            }
+        },
+        {
+            "story_pin_data": {
+                "pages": [
+                    {
+                        "blocks": [
+                            {"type": "story_pin_image_block"},
+                            {"type": "story_pin_video_block", "video": {"video_list": {}}},
+                        ]
+                    }
+                ]
+            }
+        },
+        {
+            "story_pin_data": {
+                "pages": [
+                    {
+                        "blocks": [
+                            {"type": "story_pin_image_block"},
+                            {"type": "story_pin_music_block", "audio": {}},
+                        ]
+                    }
+                ]
+            }
+        },
+        {"pages": [{"id": "page1"}, {"id": "page2"}]},
+        {"carousel_data": {"carousel_slots": [{"id": "slot1"}]}},
+    ],
+)
+def test_rejects_raw_story_pages_and_carousel_metadata_even_when_gallery_emits_count_one(
+    monkeypatch, raw_story_or_carousel_fields
+):
+    msgs = _image_gallery_messages()
+    for msg in msgs:
+        msg[-1].update(raw_story_or_carousel_fields)
+    _mock_gallery_dl(monkeypatch, msgs)
+
+    with pytest.raises(ExtractionError, match="only single-image and single native-video"):
+        PinterestDriver().extract(PIN_IMAGE_URL)
+
+
+def test_errors_and_metadata_redact_raw_query_params_fragments_and_subdomains(
+    monkeypatch, tmp_path, jpeg_bytes
+):
+    sensitive_sub = "secret-subdomain-token-777"
+    sensitive_query = "SECRET_INVITE_CODE_888"
+    sensitive_frag = "SECRET_FRAGMENT_999"
+
+    # 1. Invalid subdomain error must not echo raw subdomain, query, or fragment.
+    driver = PinterestDriver()
+    bad_sub_url = (
+        f"https://{sensitive_sub}.pinterest.com/pin/{PIN_IMAGE_ID}/"
+        f"?invite_code={sensitive_query}#{sensitive_frag}"
+    )
+    with pytest.raises(ExtractionError) as exc_info:
+        driver.extract(bad_sub_url)
+    err_text = str(exc_info.value)
+    assert sensitive_sub not in err_text
+    assert sensitive_query not in err_text
+    assert sensitive_frag not in err_text
+
+    # 2. Board rejection error must not echo raw query/passcode tokens.
+    board_dirty_url = f"https://www.pinterest.com/g1952849/test-/?invite_code={sensitive_query}#{sensitive_frag}"
+    with pytest.raises(ExtractionError) as board_exc:
+        driver.extract(board_dirty_url)
+    assert sensitive_query not in str(board_exc.value)
+    assert sensitive_frag not in str(board_exc.value)
+
+    # 3. Successful single-Pin extraction & sidecars must record only canonical Pin URL.
+    _mock_gallery_dl(monkeypatch, _image_gallery_messages())
+    _mock_http_routes(
+        monkeypatch,
+        {
+            SAMPLE_IMAGE_CDN: _make_response(SAMPLE_IMAGE_CDN, jpeg_bytes, content_type="image/jpeg"),
+        },
+    )
+    valid_dirty_url = (
+        f"https://jp.pinterest.com/pin/{PIN_IMAGE_ID}/"
+        f"?invite_code={sensitive_query}&utm_source=share#{sensitive_frag}"
+    )
+    res = process_download(valid_dirty_url, output_dir=str(tmp_path / "redacted_out"), agent_mode=True)
+    assert res["status"] == "success"
+    serialized = json.dumps(res, ensure_ascii=False)
+    assert sensitive_query not in serialized
+    assert sensitive_frag not in serialized
+    for sidecar_file in res["sidecars"].values():
+        p = Path(sidecar_file)
+        if p.suffix in {".json", ".md"}:
+            txt = p.read_text(encoding="utf-8")
+            assert sensitive_query not in txt
+            assert sensitive_frag not in txt
+            assert PIN_IMAGE_URL in txt

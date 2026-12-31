@@ -20,7 +20,7 @@ from rich.progress import Progress, BarColumn, DownloadColumn, TransferSpeedColu
 from rich.table import Table
 
 from core.exceptions import DAError, VerificationError
-from core.fetcher import Fetcher, FetcherOptions
+from core.fetcher import Fetcher, FetcherOptions, HTTP_TRANSFER_POLICY_KEYS
 from core.router import Router
 from core.sidecar import SidecarWriter
 from core.verifier import Verifier, detect_audio_container, detect_ebook_format
@@ -204,6 +204,11 @@ def process_download(
                     max_bytes=max_mb * 1024 * 1024,
                     progress_callback=progress_callback,
                 )
+            primary_policy = {
+                k: primary_asset.download_options[k]
+                for k in HTTP_TRANSFER_POLICY_KEYS
+                if primary_asset.download_options and k in primary_asset.download_options
+            }
             return (
                 fetcher.download(
                     url=primary_asset.url,
@@ -213,6 +218,7 @@ def process_download(
                     progress_callback=progress_callback,
                     **({"cookie_jar": primary_asset.cookie_jar} if primary_asset.cookie_jar is not None else {}),
                     **({"local_source": primary_asset.local_source} if primary_asset.local_source is not None else {}),
+                    **primary_policy,
                 ),
                 dest_file,
             )
@@ -291,6 +297,11 @@ def process_download(
             comp_dest = planned_paths[id(companion)]
             companion.filename = str(comp_dest.relative_to(base_dir.resolve()))
             try:
+                companion_policy = {
+                    k: companion.download_options[k]
+                    for k in HTTP_TRANSFER_POLICY_KEYS
+                    if companion.download_options and k in companion.download_options
+                }
                 fetcher.download(
                     url=companion.url,
                     dest_path=comp_dest,
@@ -298,6 +309,7 @@ def process_download(
                     expected_size=companion.expected_size,
                     **({"cookie_jar": companion.cookie_jar} if companion.cookie_jar is not None else {}),
                     **({"local_source": companion.local_source} if companion.local_source is not None else {}),
+                    **companion_policy,
                 )
                 companion_verification = Verifier.verify(comp_dest, expected_size=companion.expected_size)
                 if not companion_verification.valid:

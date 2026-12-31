@@ -2,6 +2,7 @@
 Pinterest Public Single-Pin Image and Native Video Extractor Driver
 """
 from dataclasses import dataclass
+import io
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urljoin, urlsplit
 import uuid
 
@@ -34,14 +35,18 @@ class PinterestDriver(YtDlpFallbackDriver):
     """Driver for public single-Pin Pinterest images and native videos.
 
     Out-of-scope Pinterest URLs (boards, board sections, user profiles/feeds,
-    search pages, and pin.it short links) are explicitly claimed and rejected
-    with clear scope guidance so they never fall through to YtDlpFallbackDriver.
+    search pages, pin.it short links, trailing-dot domains, credentials, and
+    non-standard ports) are explicitly claimed and rejected with redacted scope
+    guidance so they never fall through to YtDlpFallbackDriver.
     """
 
     name = "pinterest"
     category = "social"
 
     MAX_GALLERY_STDOUT_BYTES = 2 * 1024 * 1024
+    MAX_HLS_MANIFEST_BYTES = 512 * 1024
+    MAX_HLS_PLAYLIST_COUNT = 16
+    MAX_HLS_NESTING_DEPTH = 2
     GALLERY_TIMEOUT_SECONDS = 45
     MAX_REDIRECT_HOPS = 5
 
@@ -99,9 +104,30 @@ class PinterestDriver(YtDlpFallbackDriver):
     ALLOWED_WEB_SUBDOMAINS = {"www", "m", "mobile"}
     LOCALE_SUBDOMAIN_REGEX = re.compile(r"^[a-z]{2}$")
     PIN_PATH_REGEX = re.compile(r"^/pin/([0-9]+)/?$")
+    PINTEREST_GENERIC_HOST_REGEX = re.compile(
+        r"^(?:[a-z0-9-]+\.)*pinterest\.[a-z]{2,6}(?:\.[a-z]{2,3})?$"
+    )
+    HLS_URI_ATTR_REGEX = re.compile(
+        r"""\bURI=(?:"([^"]*)"|'([^']*)'|([^,\s]+))""",
+        re.IGNORECASE,
+    )
 
     IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "webp", "gif"}
     VIDEO_EXTENSIONS = {"mp4", "m3u8", "mov", "m4v", "webm"}
+    STORY_STICKER_BLOCKS = {
+        "story_pin_product_sticker_block",
+        "story_pin_static_sticker_block",
+    }
+
+    STRICT_PINIMG_HTTP_OPTIONS: Dict[str, Any] = {
+        "allowed_domains": PINIMG_DOMAINS,
+        "https_only": True,
+        "max_redirects": MAX_REDIRECT_HOPS,
+        "max_retries": 1,
+        "allow_curl_fallback": False,
+        "fail_fast_statuses": (401, 403, 429),
+        "reject_html": True,
+    }
 
     _ACCESS_MARKERS = (
         "401",
@@ -126,22 +152,66 @@ class PinterestDriver(YtDlpFallbackDriver):
         "access denied",
     )
 
+    @classmethod
+    def _matches_claimed_domain(cls, raw_host: Optional[str]) -> bool:
+        if not raw_host:
+            return False
+        normalized = raw_host.strip().lower().rstrip(".")
+        if not normalized:
+            return False
+        all_domains = cls.PINTEREST_DOMAINS + cls.SHORTLINK_DOMAINS
+        if any(normalized == d or normalized.endswith("." + d) for d in all_domains):
+            return True
+        return bool(cls.PINTEREST_GENERIC_HOST_REGEX.fullmatch(normalized))
+
     def can_handle(self, url: str) -> bool:
+        """Claim all Pinterest and pin.it HTTP(S) URLs regardless of port, trailing dot, or userinfo."""
         clean = (url or "").strip()
-        return is_http_url(clean, self.PINTEREST_DOMAINS + self.SHORTLINK_DOMAINS)
+        if not clean:
+            return False
+        candidates = [clean]
+        if "\\" in clean:
+            candidates.append(clean.replace("\\", "/"))
+        for candidate in candidates:
+            try:
+                parsed = urlsplit(candidate)
+            except ValueError:
+                continue
+            if parsed.scheme.lower() not in ("http", "https"):
+                continue
+            if self._matches_claimed_domain(parsed.hostname):
+                return True
+        return False
 
     @classmethod
     def _is_pinimg_https_url(cls, url: Any) -> bool:
+        if not isinstance(url, str) or "\\" in url:
+            return False
         if not is_http_url(url, cls.PINIMG_DOMAINS, https_only=True):
             return False
         parsed = urlsplit(url)
-        return not parsed.fragment
+        host = parsed.hostname or ""
+        if parsed.fragment or host.endswith(".") or "@" in (parsed.netloc or ""):
+            return False
+        return True
 
     @classmethod
     def _require_pinimg_url(cls, url: Any) -> str:
         if not cls._is_pinimg_https_url(url):
             raise ExtractionError("Unsafe Pinterest media URL: must use HTTPS on a valid pinimg.com host.")
         return url
+
+    @classmethod
+    def _is_pinterest_api_https_url(cls, url: Any, pin_id: str) -> bool:
+        if not isinstance(url, str) or "\\" in url:
+            return False
+        if not is_http_url(url, ("www.pinterest.com",), https_only=True):
+            return False
+        parsed = urlsplit(url)
+        if parsed.fragment or (parsed.hostname or "") != "www.pinterest.com":
+            return False
+        path = parsed.path or ""
+        return path == "/resource/PinResource/get/" or path in (f"/pin/{pin_id}/", f"/pin/{pin_id}")
 
     @classmethod
     def _is_access_or_challenge_error(cls, text: str) -> bool:
@@ -163,16 +233,49 @@ class PinterestDriver(YtDlpFallbackDriver):
         return max(matches, key=len)
 
     def _resolve_canonical_pin(self, url: str) -> Tuple[str, str]:
-        clean = (url or "").strip()
+        clean = (url or "").strip() if isinstance(url, str) else ""
+        if not clean or "\\" in clean or any(c.isspace() or ord(c) < 32 for c in clean):
+            raise ExtractionError(
+                "Invalid Pinterest URL: backslashes, whitespace, and control characters are rejected."
+            )
+
+        try:
+            parsed = urlsplit(clean)
+        except ValueError:
+            raise ExtractionError("Malformed Pinterest URL.") from None
+
+        if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+            raise ExtractionError("Invalid Pinterest URL: must use HTTP or HTTPS with a valid host.")
+
+        raw_host = parsed.hostname
+        if raw_host.endswith("."):
+            raise ExtractionError(
+                "Invalid Pinterest URL: trailing-dot domains are rejected."
+            )
+
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise ExtractionError(
+                "Invalid Pinterest URL: embedded credentials are rejected."
+            )
+
+        try:
+            port = parsed.port
+        except ValueError:
+            raise ExtractionError("Invalid Pinterest URL: malformed port is rejected.") from None
+
+        default_port = 443 if parsed.scheme == "https" else 80
+        if port not in (None, default_port):
+            raise ExtractionError(
+                "Invalid Pinterest URL: non-standard ports are rejected."
+            )
+
         if not is_http_url(clean, self.PINTEREST_DOMAINS + self.SHORTLINK_DOMAINS):
             raise ExtractionError(
-                "Invalid or disallowed Pinterest URL: spoofed domains, embedded credentials, "
+                "Invalid or disallowed Pinterest URL: spoofed domains, credentials, "
                 "and non-standard ports are rejected."
             )
 
-        parsed = urlsplit(clean)
-        host = (parsed.hostname or "").lower()
-
+        host = raw_host.lower()
         if is_http_url(clean, self.SHORTLINK_DOMAINS):
             raise ExtractionError(
                 "Pinterest short links (pin.it) are not supported; provide a canonical public "
@@ -190,7 +293,7 @@ class PinterestDriver(YtDlpFallbackDriver):
                 and not self.LOCALE_SUBDOMAIN_REGEX.fullmatch(sub)
             ):
                 raise ExtractionError(
-                    f"Unsupported Pinterest subdomain '{host}'; provide a canonical public "
+                    "Unsupported Pinterest subdomain; provide a canonical public "
                     "single-Pin URL (https://www.pinterest.com/pin/<id>/)."
                 )
 
@@ -240,113 +343,263 @@ class PinterestDriver(YtDlpFallbackDriver):
             "image and native-video URLs (https://www.pinterest.com/pin/<id>/) are supported."
         )
 
-    def _probe_pinimg_media(self, media_url: str, *, expect_kind: str) -> Tuple[str, Optional[int]]:
-        """Validate pinimg.com HTTPS media URL, redirects, HTTP status, and non-HTML response."""
+    def _open_pinimg_hop_response(
+        self,
+        session: requests.Session,
+        media_url: str,
+        *,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> Tuple[str, requests.Response]:
+        """Follow up to MAX_REDIRECT_HOPS manually, requiring HTTPS pinimg.com on every hop."""
         current_url = self._require_pinimg_url(media_url)
-        session = requests.Session()
-        session.cookies.clear()
-        headers = {
+        req_headers = {
             "User-Agent": "Mozilla/5.0",
             "Accept-Encoding": "identity",
         }
-        try:
-            for hop in range(self.MAX_REDIRECT_HOPS + 1):
-                try:
-                    resp = session.get(
-                        current_url,
-                        headers=headers,
-                        stream=True,
-                        allow_redirects=False,
-                        timeout=(10, 15),
+        if headers:
+            req_headers.update(public_headers(headers))
+
+        for hop in range(self.MAX_REDIRECT_HOPS + 1):
+            try:
+                resp = session.get(
+                    current_url,
+                    headers=req_headers,
+                    stream=True,
+                    allow_redirects=False,
+                    timeout=(10, 15),
+                )
+            except requests.RequestException:
+                raise ExtractionError(
+                    "Failed to verify Pinterest media stream; no retry was attempted."
+                ) from None
+
+            status = resp.status_code
+            if status in (301, 302, 303, 307, 308):
+                location = (resp.headers.get("Location") or "").strip()
+                resp.close()
+                if not location or "\\" in location:
+                    raise ExtractionError("Pinterest media redirect has missing or unsafe Location header.")
+                next_url = urljoin(current_url, location)
+                lower_next = next_url.lower()
+                if any(token in lower_next for token in ("/login", "login?", "/auth", "challenge", "captcha")):
+                    raise AccessDeniedError(
+                        "Pinterest media redirected to a login wall or challenge; no retry was attempted."
                     )
-                except requests.RequestException:
+                if not self._is_pinimg_https_url(next_url):
                     raise ExtractionError(
-                        "Failed to verify Pinterest media stream; no retry was attempted."
-                    ) from None
+                        "Cross-domain or non-HTTPS redirect from Pinterest media host is not allowed."
+                    )
+                if hop >= self.MAX_REDIRECT_HOPS:
+                    raise ExtractionError("Pinterest media exceeded maximum allowed redirect hops.")
+                current_url = next_url
+                continue
 
-                try:
-                    status = resp.status_code
-                    if status in (301, 302, 303, 307, 308):
-                        location = (resp.headers.get("Location") or "").strip()
-                        if not location:
-                            raise ExtractionError("Pinterest media redirect is missing Location header.")
-                        next_url = urljoin(current_url, location)
-                        lower_next = next_url.lower()
-                        if any(token in lower_next for token in ("/login", "login?", "/auth", "challenge", "captcha")):
-                            raise AccessDeniedError(
-                                "Pinterest media redirected to a login wall or challenge; no retry was attempted."
-                            )
-                        if not self._is_pinimg_https_url(next_url):
-                            raise ExtractionError(
-                                "Cross-domain or non-HTTPS redirect from Pinterest media host is not allowed."
-                            )
-                        if hop >= self.MAX_REDIRECT_HOPS:
-                            raise ExtractionError("Pinterest media exceeded maximum allowed redirect hops.")
-                        current_url = next_url
-                        continue
+            if status in (401, 403, 429):
+                resp.close()
+                raise AccessDeniedError(
+                    f"Pinterest media access denied or rate-limited (HTTP {status}); no retry was attempted."
+                )
+            if status >= 400:
+                resp.close()
+                raise ExtractionError(
+                    f"Pinterest media request failed with HTTP {status}; no retry was attempted."
+                )
 
-                    if status in (401, 403, 429):
+            return current_url, resp
+
+        raise ExtractionError("Pinterest media exceeded maximum allowed redirect hops.")
+
+    def _probe_pinimg_media(self, media_url: str, *, expect_kind: str) -> Tuple[str, Optional[int]]:
+        """Validate pinimg.com HTTPS media URL, redirects, HTTP status, and non-HTML response."""
+        session = requests.Session()
+        session.cookies.clear()
+        try:
+            current_url, resp = self._open_pinimg_hop_response(session, media_url)
+            try:
+                content_type = (resp.headers.get("Content-Type") or "").lower()
+                base_ct = content_type.split(";", 1)[0].strip()
+                if base_ct in ("text/html", "application/xhtml+xml"):
+                    snippet = self._peek_text(resp, 2048)
+                    if self._is_access_or_challenge_error(snippet) or "pinterest" in snippet.lower():
                         raise AccessDeniedError(
-                            f"Pinterest media access denied or rate-limited (HTTP {status}); no retry was attempted."
+                            "Pinterest returned an HTML login wall or challenge instead of media; "
+                            "no retry was attempted."
                         )
-                    if status >= 400:
-                        raise ExtractionError(
-                            f"Pinterest media request failed with HTTP {status}; no retry was attempted."
-                        )
+                    raise ExtractionError("Pinterest media URL returned HTML instead of binary media.")
 
-                    content_type = (resp.headers.get("Content-Type") or "").lower()
-                    base_ct = content_type.split(";", 1)[0].strip()
-                    if base_ct in ("text/html", "application/xhtml+xml"):
-                        snippet = self._peek_text(resp, 2048)
+                if expect_kind == "video" and base_ct.startswith("image/"):
+                    raise ExtractionError(
+                        "Pinterest video URL returned an image Content-Type; refusing to treat cover as video."
+                    )
+                if expect_kind == "image" and base_ct.startswith("video/"):
+                    raise ExtractionError("Pinterest image URL returned a video Content-Type.")
+
+                known_media_ct = (
+                    base_ct.startswith(("image/", "video/", "audio/"))
+                    or base_ct in ("application/vnd.apple.mpegurl", "application/x-mpegurl")
+                )
+                if not known_media_ct:
+                    snippet = self._peek_text(resp, 512)
+                    if self._looks_like_html(snippet):
                         if self._is_access_or_challenge_error(snippet) or "pinterest" in snippet.lower():
                             raise AccessDeniedError(
                                 "Pinterest returned an HTML login wall or challenge instead of media; "
                                 "no retry was attempted."
                             )
-                        raise ExtractionError("Pinterest media URL returned HTML instead of binary media.")
+                        raise ExtractionError("Pinterest media URL returned HTML instead of media.")
 
-                    if expect_kind == "video" and base_ct.startswith("image/"):
-                        raise ExtractionError(
-                            "Pinterest video URL returned an image Content-Type; refusing to treat cover as video."
-                        )
-                    if expect_kind == "image" and base_ct.startswith("video/"):
-                        raise ExtractionError("Pinterest image URL returned a video Content-Type.")
-
-                    known_media_ct = (
-                        base_ct.startswith(("image/", "video/", "audio/"))
-                        or base_ct in ("application/vnd.apple.mpegurl", "application/x-mpegurl")
+                cl = resp.headers.get("Content-Length")
+                ce = (resp.headers.get("Content-Encoding") or "").strip().lower()
+                expected_size = (
+                    int(cl)
+                    if (
+                        resp.status_code == 200
+                        and expect_kind != "hls"
+                        and cl
+                        and cl.isdigit()
+                        and int(cl) > 0
+                        and ce in ("", "identity")
                     )
-                    if not known_media_ct:
-                        snippet = self._peek_text(resp, 512)
-                        if self._looks_like_html(snippet):
-                            if self._is_access_or_challenge_error(snippet) or "pinterest" in snippet.lower():
-                                raise AccessDeniedError(
-                                    "Pinterest returned an HTML login wall or challenge instead of media; "
-                                    "no retry was attempted."
-                                )
-                            raise ExtractionError("Pinterest media URL returned HTML instead of media.")
-
-                    cl = resp.headers.get("Content-Length")
-                    ce = (resp.headers.get("Content-Encoding") or "").strip().lower()
-                    expected_size = (
-                        int(cl)
-                        if (
-                            status == 200
-                            and expect_kind != "hls"
-                            and cl
-                            and cl.isdigit()
-                            and int(cl) > 0
-                            and ce in ("", "identity")
-                        )
-                        else None
-                    )
-                    return current_url, expected_size
-                finally:
-                    resp.close()
+                    else None
+                )
+                return current_url, expected_size
+            finally:
+                resp.close()
         finally:
             session.close()
 
-        raise ExtractionError("Pinterest media exceeded maximum allowed redirect hops.")
+    def _fetch_pinimg_manifest_text(self, manifest_url: str) -> Tuple[str, str]:
+        """Fetch an HLS .m3u8 manifest hop-by-hop on HTTPS pinimg.com with zero retries."""
+        session = requests.Session()
+        session.cookies.clear()
+        try:
+            final_url, resp = self._open_pinimg_hop_response(session, manifest_url)
+            try:
+                content_type = (resp.headers.get("Content-Type") or "").lower()
+                base_ct = content_type.split(";", 1)[0].strip()
+                if base_ct in ("text/html", "application/xhtml+xml"):
+                    raise AccessDeniedError(
+                        "Pinterest HLS manifest returned an HTML login wall or challenge; no retry was attempted."
+                    )
+
+                chunks: List[bytes] = []
+                total = 0
+                try:
+                    for chunk in resp.iter_content(chunk_size=16384):
+                        if not chunk:
+                            continue
+                        if isinstance(chunk, str):
+                            chunk = chunk.encode("utf-8")
+                        total += len(chunk)
+                        if total > self.MAX_HLS_MANIFEST_BYTES:
+                            raise ExtractionError("Pinterest HLS manifest exceeded safety size limit.")
+                        chunks.append(bytes(chunk))
+                except ExtractionError:
+                    raise
+                except Exception:
+                    raw = getattr(resp, "content", b"") or b""
+                    if len(raw) > self.MAX_HLS_MANIFEST_BYTES:
+                        raise ExtractionError("Pinterest HLS manifest exceeded safety size limit.") from None
+                    chunks = [bytes(raw)]
+
+                body = b"".join(chunks).decode("utf-8", errors="replace")
+                if self._looks_like_html(body):
+                    if self._is_access_or_challenge_error(body) or "pinterest" in body.lower():
+                        raise AccessDeniedError(
+                            "Pinterest HLS manifest returned an HTML login wall or challenge; no retry was attempted."
+                        )
+                    raise ExtractionError("Pinterest HLS manifest returned HTML instead of m3u8 content.")
+                return final_url, body
+            finally:
+                resp.close()
+        finally:
+            session.close()
+
+    @classmethod
+    def _validate_m3u8_text(cls, base_url: str, manifest_text: str) -> List[str]:
+        """Validate every variant, segment, EXT-X-KEY, EXT-X-MAP, and EXT-X-MEDIA URI in an m3u8."""
+        lines = [line.strip() for line in (manifest_text or "").splitlines() if line.strip()]
+        if not lines or not lines[0].startswith("#EXTM3U"):
+            raise ExtractionError("Invalid Pinterest HLS playlist: missing #EXTM3U header.")
+
+        child_playlists: List[str] = []
+        uri_entry_count = 0
+        expecting_stream_variant = False
+
+        for line in lines:
+            if line.startswith("#"):
+                upper_line = line.upper()
+                if upper_line.startswith("#EXT-X-STREAM-INF"):
+                    expecting_stream_variant = True
+
+                for match in cls.HLS_URI_ATTR_REGEX.finditer(line):
+                    raw_attr_uri = (
+                        match.group(1)
+                        if match.group(1) is not None
+                        else (match.group(2) if match.group(2) is not None else match.group(3))
+                    )
+                    if not raw_attr_uri or "\\" in raw_attr_uri:
+                        raise ExtractionError("Unsafe or empty URI attribute in Pinterest HLS manifest.")
+                    resolved_attr = urljoin(base_url, raw_attr_uri)
+                    if not cls._is_pinimg_https_url(resolved_attr):
+                        raise ExtractionError(
+                            "Unsafe non-pinimg.com or non-HTTPS URI attribute (e.g. EXT-X-KEY/MEDIA/MAP) "
+                            "in Pinterest HLS manifest."
+                        )
+                    uri_entry_count += 1
+                    is_playlist_attr = (
+                        upper_line.startswith(("#EXT-X-MEDIA", "#EXT-X-I-FRAME-STREAM-INF"))
+                        or urlsplit(resolved_attr).path.lower().endswith(".m3u8")
+                    )
+                    if is_playlist_attr and resolved_attr not in child_playlists:
+                        child_playlists.append(resolved_attr)
+                continue
+
+            if "\\" in line:
+                raise ExtractionError("Unsafe backslash URI in Pinterest HLS manifest.")
+            resolved_uri = urljoin(base_url, line)
+            if not cls._is_pinimg_https_url(resolved_uri):
+                raise ExtractionError(
+                    "Unsafe non-pinimg.com or non-HTTPS segment/variant URI in Pinterest HLS manifest."
+                )
+            uri_entry_count += 1
+            is_child_m3u8 = expecting_stream_variant or urlsplit(resolved_uri).path.lower().endswith(".m3u8")
+            expecting_stream_variant = False
+            if is_child_m3u8 and resolved_uri not in child_playlists:
+                child_playlists.append(resolved_uri)
+
+        if uri_entry_count < 1:
+            raise ExtractionError("Pinterest HLS manifest contains no playable segments or variants.")
+
+        return child_playlists
+
+    def _validate_pinimg_hls_manifest(
+        self,
+        manifest_url: str,
+        *,
+        _depth: int = 0,
+        _visited: Optional[Set[str]] = None,
+    ) -> str:
+        """Fetch and recursively validate an HLS master/media playlist tree on HTTPS pinimg.com."""
+        visited = _visited if _visited is not None else set()
+        self._require_pinimg_url(manifest_url)
+        if manifest_url in visited:
+            return manifest_url
+        if _depth > self.MAX_HLS_NESTING_DEPTH or len(visited) >= self.MAX_HLS_PLAYLIST_COUNT:
+            raise ExtractionError("Pinterest HLS manifest nesting or variant count exceeded safety limit.")
+
+        visited.add(manifest_url)
+        final_url, body = self._fetch_pinimg_manifest_text(manifest_url)
+        visited.add(final_url)
+        children = self._validate_m3u8_text(final_url, body)
+        for child_url in children:
+            if child_url not in visited:
+                self._validate_pinimg_hls_manifest(
+                    child_url,
+                    _depth=_depth + 1,
+                    _visited=visited,
+                )
+        return final_url
 
     @staticmethod
     def _peek_text(resp: requests.Response, limit: int) -> str:
@@ -359,6 +612,39 @@ class PinterestDriver(YtDlpFallbackDriver):
         if isinstance(chunk, (bytes, bytearray)):
             return bytes(chunk[:limit]).decode("utf-8", errors="replace")
         return ""
+
+    @classmethod
+    def _iter_pin_video_lists(cls, data: Dict[str, Any]) -> List[Dict[str, Any]]:
+        video_lists: List[Dict[str, Any]] = []
+        videos = data.get("videos")
+        if isinstance(videos, dict) and isinstance(videos.get("video_list"), dict):
+            video_lists.append(videos["video_list"])
+        story = data.get("story_pin_data")
+        if isinstance(story, dict):
+            for page in story.get("pages") or []:
+                if not isinstance(page, dict):
+                    continue
+                for block in page.get("blocks") or []:
+                    if not isinstance(block, dict):
+                        continue
+                    video = block.get("video")
+                    if isinstance(video, dict) and isinstance(video.get("video_list"), dict):
+                        video_lists.append(video["video_list"])
+        return video_lists
+
+    @classmethod
+    def _pin_has_direct_mp4_in_metadata(cls, data: Dict[str, Any]) -> bool:
+        for vlist in cls._iter_pin_video_lists(data):
+            for fmt_key, fmt_val in vlist.items():
+                if not isinstance(fmt_val, dict):
+                    continue
+                fmt_url = fmt_val.get("url")
+                if not isinstance(fmt_url, str) or not cls._is_pinimg_https_url(fmt_url):
+                    continue
+                path_lower = urlsplit(fmt_url).path.lower()
+                if "hls" not in str(fmt_key).lower() and not path_lower.endswith(".m3u8") and path_lower.endswith(".mp4"):
+                    return True
+        return False
 
     @classmethod
     def _has_story_video(cls, data: Dict[str, Any]) -> bool:
@@ -376,24 +662,106 @@ class PinterestDriver(YtDlpFallbackDriver):
         return False
 
     @classmethod
+    def _validate_raw_story_and_carousel_fields(cls, data: Dict[str, Any]) -> None:
+        if data.get("carousel_data"):
+            raise ExtractionError(
+                "Multi-item Carousel Pinterest Pins are not supported; "
+                "only single-image and single native-video Pins are supported."
+            )
+
+        top_pages = data.get("pages")
+        if top_pages is not None:
+            if not isinstance(top_pages, list) or len(top_pages) != 1:
+                raise ExtractionError(
+                    "Multi-page Story Pinterest Pins are not supported; "
+                    "only single-image and single native-video Pins are supported."
+                )
+
+        story = data.get("story_pin_data")
+        if story is not None and story != {}:
+            if not isinstance(story, dict):
+                raise ExtractionError(
+                    "Unsupported Story Pin metadata; only single-image and single native-video Pins are supported."
+                )
+            for count_key in ("page_count", "total_pages"):
+                raw_page_count = story.get(count_key)
+                if type(raw_page_count) is int and raw_page_count > 1:
+                    raise ExtractionError(
+                        "Multi-page Story Pinterest Pins are not supported; "
+                        "only single-image and single native-video Pins are supported."
+                    )
+            pages = story.get("pages")
+            if pages is not None:
+                if not isinstance(pages, list) or len(pages) != 1 or not isinstance(pages[0], dict):
+                    raise ExtractionError(
+                        "Multi-page Story Pinterest Pins are not supported; "
+                        "only single-image and single native-video Pins are supported."
+                    )
+                blocks = pages[0].get("blocks")
+                if blocks is not None:
+                    if not isinstance(blocks, list):
+                        raise ExtractionError("Invalid Story Pin block metadata.")
+                    content_blocks = []
+                    for block in blocks:
+                        if not isinstance(block, dict):
+                            raise ExtractionError("Invalid Story Pin block entry.")
+                        btype = str(block.get("type") or "")
+                        if btype in cls.STORY_STICKER_BLOCKS:
+                            continue
+                        if (
+                            btype in ("story_pin_music_block", "story_pin_paragraph_block")
+                            or "audio" in block
+                            or "text" in block
+                        ):
+                            raise ExtractionError(
+                                "Mixed-media or rich Story blocks in Pinterest Pins are not supported; "
+                                "only single-image and single native-video Pins are supported."
+                            )
+                        content_blocks.append(block)
+                    if len(content_blocks) != 1:
+                        raise ExtractionError(
+                            "Multi-block Story Pinterest Pins are not supported; "
+                            "only single-image and single native-video Pins are supported."
+                        )
+
+    @classmethod
     def _validate_pin_record(cls, data: Dict[str, Any], pin_id: str) -> None:
         raw_id = data.get("id")
         if not ((isinstance(raw_id, str) or type(raw_id) is int) and str(raw_id) == pin_id):
             raise ExtractionError("Pinterest Pin ID mismatch in gallery-dl metadata.")
 
         embed = data.get("embed")
-        if isinstance(embed, dict) and embed.get("src"):
-            if not cls._is_pinimg_https_url(embed["src"]):
+        if embed is not None and embed != {}:
+            if not isinstance(embed, dict):
                 raise ExtractionError(
                     "External embedded media Pins are not supported; only native Pinterest "
                     "images and videos are supported."
                 )
+            src = embed.get("src") or embed.get("url")
+            if src and not cls._is_pinimg_https_url(src):
+                raise ExtractionError(
+                    "External embedded media Pins are not supported; only native Pinterest "
+                    "images and videos are supported."
+                )
+            embed_type = str(embed.get("type") or "").strip().lower()
+            if embed_type and embed_type not in ("gif", "image") and not (src and cls._is_pinimg_https_url(src)):
+                raise ExtractionError(
+                    "External embedded media Pins are not supported; only native Pinterest "
+                    "images and videos are supported."
+                )
+
+        cls._validate_raw_story_and_carousel_fields(data)
 
         if data.get("is_video") is True and not data.get("videos") and not cls._has_story_video(data):
             raise ExtractionError(
                 "Pin is marked as video without native Pinterest video streams; "
                 "refusing to treat cover image as video."
             )
+
+        for vlist in cls._iter_pin_video_lists(data):
+            for fmt_val in vlist.values():
+                if isinstance(fmt_val, dict) and fmt_val.get("url") is not None:
+                    cls._require_pinimg_url(fmt_val.get("url"))
 
     def _inspect_with_gallery_dl(self, canonical_url: str, pin_id: str) -> Tuple[Dict[str, Any], _GalleryMediaItem]:
         command = [
@@ -689,6 +1057,7 @@ class PinterestDriver(YtDlpFallbackDriver):
             expected_size=expected_size,
             headers={"User-Agent": "Mozilla/5.0"},
             download_strategy="http",
+            download_options=dict(self.STRICT_PINIMG_HTTP_OPTIONS),
         )
         return AssetPackage(
             platform="pinterest",
@@ -697,6 +1066,181 @@ class PinterestDriver(YtDlpFallbackDriver):
             assets=[primary],
             metadata=metadata,
         )
+
+    def _install_ytdlp_urlopen_guard(
+        self,
+        ydl: Any,
+        *,
+        pin_id: str,
+        max_bytes: int,
+        transfer_mode: bool,
+    ) -> None:
+        """Install hop-by-hop HTTPS allowlist, zero-retry 401/403/429 abort, and m3u8 checks on real YoutubeDL."""
+        if not (hasattr(ydl, "_request_director") and callable(getattr(ydl, "urlopen", None))):
+            return
+
+        from yt_dlp.networking.common import Request as YtdlpRequest, Response as YtdlpResponse
+
+        error_cls = DownloadError if transfer_mode else ExtractionError
+        cumulative_media_bytes = 0
+
+        def guarded_urlopen(req: Any) -> Any:
+            nonlocal cumulative_media_bytes
+            if isinstance(req, str):
+                target_url = req
+                method = "GET"
+                raw_headers = {}
+                body_data = None
+            elif isinstance(req, YtdlpRequest):
+                target_url = req.url
+                method = (req.method or ("POST" if req.data is not None else "GET")).upper()
+                raw_headers = dict(req.headers or {})
+                body_data = req.data
+            else:
+                target_url = getattr(req, "full_url", None) or getattr(req, "url", "")
+                method = (getattr(req, "get_method", lambda: "GET")() or "GET").upper()
+                raw_headers = dict(getattr(req, "headers", {}) or {})
+                body_data = getattr(req, "data", None)
+
+            if method not in ("GET", "HEAD"):
+                raise error_cls("Disallowed HTTP method in Pinterest yt-dlp request.")
+
+            is_api = self._is_pinterest_api_https_url(target_url, pin_id)
+            if not is_api and not self._is_pinimg_https_url(target_url):
+                raise error_cls(
+                    "Blocked yt-dlp request outside allowed HTTPS Pinterest API and pinimg.com hosts."
+                )
+
+            req_headers = {"User-Agent": "Mozilla/5.0", "Accept-Encoding": "identity"}
+            req_headers.update(public_headers(raw_headers))
+            # Never strip Accept-Encoding=identity so returned fp matches stripped headers.
+            req_headers["Accept-Encoding"] = "identity"
+
+            session = requests.Session()
+            session.cookies.clear()
+            current_url = target_url
+            try:
+                for hop in range(self.MAX_REDIRECT_HOPS + 1):
+                    try:
+                        resp = session.request(
+                            method,
+                            current_url,
+                            headers=req_headers,
+                            data=body_data if hop == 0 else None,
+                            stream=True,
+                            allow_redirects=False,
+                            timeout=(10, 15),
+                        )
+                    except requests.RequestException:
+                        raise error_cls("Pinterest yt-dlp network request failed; no retry was attempted.") from None
+
+                    status = resp.status_code
+                    if status in (301, 302, 303, 307, 308):
+                        location = (resp.headers.get("Location") or "").strip()
+                        resp.close()
+                        if not location or "\\" in location:
+                            raise error_cls("Unsafe or missing redirect Location in Pinterest yt-dlp request.")
+                        next_url = urljoin(current_url, location)
+                        lower_next = next_url.lower()
+                        if any(tok in lower_next for tok in ("/login", "login?", "/auth", "challenge", "captcha")):
+                            raise AccessDeniedError(
+                                "Pinterest video request redirected to login wall or challenge; aborted immediately."
+                            )
+                        allowed_next = (
+                            self._is_pinterest_api_https_url(next_url, pin_id)
+                            if is_api
+                            else self._is_pinimg_https_url(next_url)
+                        )
+                        if not allowed_next:
+                            raise error_cls(
+                                "Blocked cross-domain or non-HTTPS redirect in Pinterest yt-dlp request."
+                            )
+                        if hop >= self.MAX_REDIRECT_HOPS:
+                            raise error_cls("Exceeded maximum redirect hops in Pinterest yt-dlp request.")
+                        current_url = next_url
+                        method = "GET"
+                        continue
+
+                    if status in (401, 403, 429):
+                        resp.close()
+                        raise AccessDeniedError(
+                            f"Pinterest video request denied or rate-limited (HTTP {status}); aborted immediately."
+                        )
+
+                    if status >= 400:
+                        reason = resp.reason
+                        resp.close()
+                        if transfer_mode or is_api:
+                            raise error_cls(
+                                f"Pinterest video/fragment request failed with HTTP {status}; aborted immediately."
+                            )
+                        from yt_dlp.networking.exceptions import HTTPError as YtdlpHTTPError
+                        raise YtdlpHTTPError(
+                            YtdlpResponse(io.BytesIO(b""), current_url, {}, status=status, reason=reason),
+                            redirect_loop=False,
+                        )
+
+                    try:
+                        base_ct = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                        if not is_api and base_ct in ("text/html", "application/xhtml+xml"):
+                            raise AccessDeniedError(
+                                "Pinterest media endpoint returned HTML instead of video/HLS content."
+                            )
+
+                        is_m3u8 = (
+                            urlsplit(current_url).path.lower().endswith(".m3u8")
+                            or base_ct in ("application/vnd.apple.mpegurl", "application/x-mpegurl")
+                        )
+                        per_request_cap = (
+                            self.MAX_HLS_MANIFEST_BYTES
+                            if is_m3u8
+                            else (2 * 1024 * 1024 if is_api else max_bytes)
+                        )
+
+                        buf = bytearray()
+                        for chunk in resp.iter_content(chunk_size=65536):
+                            if not chunk:
+                                continue
+                            buf.extend(chunk)
+                            if len(buf) > per_request_cap:
+                                if not is_api and not is_m3u8:
+                                    raise FileTooLargeError(
+                                        f"Download exceeded maximum size threshold ({max_bytes / (1024 * 1024):.1f}MB)"
+                                    )
+                                raise error_cls("Pinterest metadata/HLS manifest exceeded safety size limit.")
+                            if not is_api and not is_m3u8:
+                                cumulative_media_bytes += len(chunk)
+                                if cumulative_media_bytes > max_bytes:
+                                    raise FileTooLargeError(
+                                        f"Download exceeded maximum size threshold ({max_bytes / (1024 * 1024):.1f}MB)"
+                                    )
+
+                        payload = bytes(buf)
+                        if is_m3u8:
+                            text_body = payload.decode("utf-8", errors="replace")
+                            self._validate_m3u8_text(current_url, text_body)
+
+                        clean_resp_headers = {
+                            k: v
+                            for k, v in resp.headers.items()
+                            if k.lower() not in {"content-encoding", "transfer-encoding", "content-length"}
+                        }
+                        clean_resp_headers["Content-Length"] = str(len(payload))
+                        return YtdlpResponse(
+                            io.BytesIO(payload),
+                            current_url,
+                            clean_resp_headers,
+                            status=status,
+                            reason=resp.reason,
+                        )
+                    finally:
+                        resp.close()
+            finally:
+                session.close()
+
+            raise error_cls("Exceeded maximum redirect hops in Pinterest yt-dlp request.")
+
+        ydl.urlopen = guarded_urlopen
 
     def _validate_ytdlp_video_info(self, info: Any, pin_id: str) -> List[Dict[str, Any]]:
         if not info or not isinstance(info, dict):
@@ -763,6 +1307,7 @@ class PinterestDriver(YtDlpFallbackDriver):
         canonical_url: str,
         pin_id: str,
         pin_dir: Dict[str, Any],
+        item: _GalleryMediaItem,
         **kwargs,
     ) -> AssetPackage:
         try:
@@ -772,25 +1317,40 @@ class PinterestDriver(YtDlpFallbackDriver):
 
         audio_only = bool(kwargs.get("audio_only", False))
         max_bytes = kwargs.get("max_bytes") or self.MAX_ASSET_BYTES
+        validated_hls_urls: Set[str] = set()
+
         ydl_opts = {
             "quiet": True,
             "no_warnings": True,
             "skip_download": True,
             "extract_flat": False,
             "noplaylist": True,
+            "allowed_extractors": [r"^pinterest$"],
             "socket_timeout": 15,
             "retries": 0,
         }
 
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                self._install_ytdlp_urlopen_guard(
+                    ydl, pin_id=pin_id, max_bytes=max_bytes, transfer_mode=False
+                )
                 info = ydl.extract_info(canonical_url, download=False)
+        except (AccessDeniedError, ExtractionError, FileTooLargeError):
+            raise
         except Exception as exc:
             err_msg = str(exc)
             if self._is_access_or_challenge_error(err_msg) or self._looks_like_html(err_msg):
                 raise AccessDeniedError(
                     "Pinterest video access denied, login required, challenge, or rate limit encountered; "
                     "no retry was attempted."
+                ) from None
+            if any(
+                marker in err_msg.lower()
+                for marker in ("not allowed", "unsupported url", "no suitable extractor")
+            ):
+                raise ExtractionError(
+                    "External embedded media Pins are not supported; only native Pinterest videos are supported."
                 ) from None
             raise ExtractionError("Failed to extract native Pinterest video metadata.") from None
 
@@ -819,18 +1379,26 @@ class PinterestDriver(YtDlpFallbackDriver):
                 expected_size=expected_size,
                 headers=asset_headers,
                 download_strategy="http",
+                download_options=dict(self.STRICT_PINIMG_HTTP_OPTIONS),
             )
         else:
-            # HLS-only or split audio/video streams: probe manifest on pinimg.com first,
-            # then let download_primary re-resolve on canonical_url via yt-dlp.
-            first_manifest_url = valid_formats[0]["url"]
-            self._probe_pinimg_media(first_manifest_url, expect_kind="hls")
+            # HLS-only or split audio/video streams: fetch and line-validate every m3u8
+            # manifest (variants, segments, EXT-X-KEY/MAP/MEDIA) on HTTPS pinimg.com first.
+            manifest_urls: List[str] = []
+            for fmt in valid_formats:
+                fmt_url = fmt["url"]
+                if fmt_url not in manifest_urls:
+                    manifest_urls.append(fmt_url)
+                if fmt_url not in validated_hls_urls:
+                    self._validate_pinimg_hls_manifest(fmt_url, _visited=validated_hls_urls)
+
             ext = self._native_audio_ext(filtered_info) if audio_only else "mp4"
             selector = "ba/b" if audio_only else "bv*+ba/b"
             options: Dict[str, Any] = {
                 "source_url": canonical_url,
                 "pin_id": pin_id,
                 "format": selector,
+                "manifest_urls": manifest_urls,
             }
             if not audio_only:
                 options["merge_output_format"] = "mp4"
@@ -874,6 +1442,7 @@ class PinterestDriver(YtDlpFallbackDriver):
                         file_type="cover",
                         headers={"User-Agent": "Mozilla/5.0"},
                         download_strategy="http",
+                        download_options=dict(self.STRICT_PINIMG_HTTP_OPTIONS),
                     )
                 )
 
@@ -933,8 +1502,8 @@ class PinterestDriver(YtDlpFallbackDriver):
         if item.kind == "image":
             return self._build_image_package(canonical_url, pin_id, pin_dir, item)
         if item.kind == "video":
-            return self._extract_native_video(canonical_url, pin_id, pin_dir, **kwargs)
-        raise ExtractionError(f"Unsupported Pinterest media kind: {item.kind}")
+            return self._extract_native_video(canonical_url, pin_id, pin_dir, item, **kwargs)
+        raise ExtractionError("Unsupported Pinterest media kind.")
 
     def download_primary(
         self,
@@ -943,15 +1512,31 @@ class PinterestDriver(YtDlpFallbackDriver):
         max_bytes: int,
         progress_callback=None,
     ) -> Tuple[int, Path]:
-        """Download native HLS/split-track Pinterest video with strict Pin & pinimg validation."""
+        """Download native HLS/split-track Pinterest video with strict Pin, m3u8, and pinimg validation."""
         import yt_dlp
 
         options = asset.download_options or {}
         source_url = options.get("source_url") or asset.url
-        canonical_url, pin_id = self._resolve_canonical_pin(source_url)
+        try:
+            canonical_url, pin_id = self._resolve_canonical_pin(source_url)
+        except AccessDeniedError:
+            raise
+        except ExtractionError as exc:
+            raise DownloadError(str(exc)) from None
+
         expected_pin_id = str(options.get("pin_id") or pin_id)
         if expected_pin_id != pin_id:
             raise DownloadError("Pinterest Pin ID mismatch in download options.")
+
+        # Validate every declared HLS manifest line-by-line before launching yt-dlp transfer.
+        visited_manifests: Set[str] = set()
+        for m_url in options.get("manifest_urls") or []:
+            try:
+                self._validate_pinimg_hls_manifest(m_url, _visited=visited_manifests)
+            except AccessDeniedError:
+                raise
+            except ExtractionError as exc:
+                raise DownloadError(str(exc)) from None
 
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         temp_dir = dest_path.parent / f".da-ytdlp-{uuid.uuid4().hex}"
@@ -990,6 +1575,13 @@ class PinterestDriver(YtDlpFallbackDriver):
                 fmt_url = fmt.get("url")
                 if not self._is_pinimg_https_url(fmt_url):
                     raise DownloadError("Pinterest video download resolved outside allowed HTTPS pinimg.com hosts.")
+                if urlsplit(fmt_url).path.lower().endswith(".m3u8") and fmt_url not in visited_manifests:
+                    try:
+                        self._validate_pinimg_hls_manifest(fmt_url, _visited=visited_manifests)
+                    except AccessDeniedError:
+                        raise
+                    except ExtractionError as exc:
+                        raise DownloadError(str(exc)) from None
             return None
 
         ydl_opts: Dict[str, Any] = {
@@ -998,11 +1590,14 @@ class PinterestDriver(YtDlpFallbackDriver):
             "noprogress": True,
             "noplaylist": True,
             "playlist_items": "1",
+            "allowed_extractors": [r"^pinterest$"],
             "match_filter": enforce_pinterest_boundaries,
             "overwrites": True,
             "socket_timeout": 15,
             "retries": 0,
             "fragment_retries": 0,
+            "skip_unavailable_fragments": False,
+            "hls_prefer_native": True,
             "outtmpl": str(temp_dir / "media.%(ext)s"),
             "format": options.get("format") or "bv*+ba/b",
             "progress_hooks": [on_progress],
@@ -1015,6 +1610,9 @@ class PinterestDriver(YtDlpFallbackDriver):
 
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                self._install_ytdlp_urlopen_guard(
+                    ydl, pin_id=pin_id, max_bytes=max_bytes, transfer_mode=True
+                )
                 ydl.download([canonical_url])
 
             produced = [
